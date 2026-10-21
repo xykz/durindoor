@@ -56,6 +56,11 @@ const ROTATION_LOCK_GROUP = {
   kiro: "kiro",
   "kimi-coding": "kimi-coding",
   qwen: "qwen",
+  // CodeBuddy rotates the refresh token on every use, so two concurrent
+  // refreshes for sibling accounts invalidate each other's brand-new token
+  // (observed: two refresh POSTs 390ms apart in the same scheduler tick).
+  // A lone refresh still takes the no-lock fast path, so there is no latency cost.
+  "codebuddy-cn": "codebuddy-cn",
 };
 
 // Protective settle gap (ms) between two consecutive sibling refreshes when

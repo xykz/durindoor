@@ -42,6 +42,14 @@ If health fails, DurinDoor is not reachable. If the model list fails, check the 
 - Check whether the upstream account revoked access.
 - For unavailable connections, read the dashboard error detail before reconnecting. Transport failures retain safe diagnostics such as `fetch failed (ECONNREFUSED)`; use the code to check DNS, firewall, proxy, and upstream reachability.
 
+### Reconnect CodeBuddy (Tencent) OAuth
+
+CodeBuddy rotates its refresh token on every use. When the stored one is already dead, the refresh endpoint answers HTTP 401 with `{"code":12153,"msg":"12153:refresh token is invalid"}`, and no amount of retrying can revive it — only a new device-code login can.
+
+- Logs show `CodeBuddy refresh token is invalid. Reconnect this account.` → reconnect the account from the dashboard. Do not wait for the background scheduler; it will keep failing on the same dead token.
+- The connection is marked `reauth_required`, which excludes it from account selection. It stays active in the provider list until you reconnect or deactivate it.
+- Any other refresh failure (`5xx`, `system busy`, network reset) is treated as retryable and keeps the old credential; only reconnect when the log says the token itself is invalid.
+
 ## Rate limits or quota exhaustion
 
 - Check Usage and Provider Limits in the dashboard.

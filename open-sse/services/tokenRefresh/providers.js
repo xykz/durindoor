@@ -1,5 +1,10 @@
 import { PROVIDERS, PROVIDER_OAUTH } from "../../config/providers.js";
-import { OAUTH_ENDPOINTS, GITHUB_COPILOT } from "../../config/appConstants.js";
+import {
+  OAUTH_ENDPOINTS,
+  GITHUB_COPILOT,
+  CODEBUDDY_DEFAULT_TOKEN_LIFETIME_S,
+  CODEBUDDY_INVALID_REFRESH_CODE
+} from "../../config/appConstants.js";
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { buildKiroOidcEndpoint, KIRO_DEFAULT_REGION } from "../../config/kiroRegions.js";
 import { dedupRefresh } from "./dedup.js";
@@ -649,56 +654,113 @@ export async function refreshCopilotToken(githubAccessToken, log, proxyOptions =
   }, log, proxyOptions);
 }
 
+// CodeBuddy's error envelope is { code, msg } (not OAuth's { error, error_description }),
+// so classifyOAuthRefreshError cannot be reused here.
+function parseCodebuddyErrorBody(errorText) {
+  if (!isString(errorText)) return null;
+  try {
+    return JSON.parse(errorText);
+  } catch {
+    return null;
+  }
+}
+
+// A dead refresh token is terminal: retrying it every background tick only burns
+// requests and hides the real "reconnect this account" signal from the user.
+function isCodebuddyRefreshTokenDead(status, payload) {
+  if (status === 401) return true;
+  if (Number(payload?.code) === CODEBUDDY_INVALID_REFRESH_CODE) return true;
+  const message = String(payload?.msg ?? payload?.message ?? "").toLowerCase();
+  return message.includes("refresh token is invalid");
+}
+
 // CodeBuddy (Tencent) refresh — POST /v2/plugin/auth/token/refresh with the
 // refresh token carried in the X-Refresh-Token header (not a form body),
 // matching the official CodeBuddy CLI. Response: { code: 0, data: <token> }.
+//
+// Failure contract (callers classify on the return shape, never on exceptions):
+// - dead refresh token (HTTP 401 / code 12153 / "refresh token is invalid")
+//   → { error: "unrecoverable_refresh_error" } so the credential layer pins the
+//     connection to reauth_required instead of retrying it forever;
+// - anything else (5xx, network, malformed body) → null, i.e. retryable.
 export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("codebuddy-cn", refreshToken, async () => {
-    const oauth = PROVIDER_OAUTH["codebuddy-cn"] || {};
-    const response = await proxyAwareFetch(oauth.refreshUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent": oauth.userAgent,
-        "X-Requested-With": "XMLHttpRequest",
-        "X-Domain": "copilot.tencent.com",
-        "X-Refresh-Token": refreshToken,
-        "X-Auth-Refresh-Source": "plugin",
-        "X-Product": "SaaS"
-      },
-      body: "{}"
-    }, proxyOptions);
+    try {
+      const oauth = PROVIDER_OAUTH["codebuddy-cn"] || {};
+      const response = await proxyAwareFetch(oauth.refreshUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": oauth.userAgent,
+          "X-Requested-With": "XMLHttpRequest",
+          "X-Domain": "copilot.tencent.com",
+          "X-Refresh-Token": refreshToken,
+          "X-Auth-Refresh-Source": "plugin",
+          "X-Product": "SaaS"
+        },
+        body: "{}"
+      }, proxyOptions);
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      log?.error?.("TOKEN_REFRESH", "Failed to refresh CodeBuddy token", {
-        status: response.status,
-        error: safeRefreshError(errorText)
+      if (!response.ok) {
+        const errorText = await response.text();
+        if (isCodebuddyRefreshTokenDead(response.status, parseCodebuddyErrorBody(errorText))) {
+          log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token is invalid. Reconnect this account.", {
+            status: response.status,
+            code: CODEBUDDY_INVALID_REFRESH_CODE,
+            error: safeRefreshError(errorText)
+          });
+          return { error: "unrecoverable_refresh_error", code: CODEBUDDY_INVALID_REFRESH_CODE };
+        }
+        log?.error?.("TOKEN_REFRESH", "Failed to refresh CodeBuddy token", {
+          status: response.status,
+          error: safeRefreshError(errorText)
+        });
+        return null;
+      }
+
+      const data = await response.json();
+      if (data.code !== 0 || !data.data?.accessToken) {
+        if (isCodebuddyRefreshTokenDead(0, data)) {
+          log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token is invalid. Reconnect this account.", {
+            code: data.code,
+            msg: safeRefreshError(data.msg)
+          });
+          return { error: "unrecoverable_refresh_error", code: data.code };
+        }
+        log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no token", {
+          code: data.code,
+          msg: safeRefreshError(data.msg)
+        });
+        return null;
+      }
+
+      // expiresIn drives expiresAt: without a positive value the connection stays
+      // permanently "expired", so every background tick re-selects it (refresh storm)
+      // and lastRefreshAt is never stamped.
+      const reportedExpiresIn = Number(data.data.expiresIn);
+      const expiresIn =
+        Number.isSafeInteger(reportedExpiresIn) && reportedExpiresIn > 0 ?
+        reportedExpiresIn :
+        CODEBUDDY_DEFAULT_TOKEN_LIFETIME_S;
+
+      log?.info?.("TOKEN_REFRESH", "Successfully refreshed CodeBuddy token", {
+        hasNewAccessToken: !!data.data.accessToken,
+        hasNewRefreshToken: !!data.data.refreshToken,
+        expiresIn
+      });
+
+      return {
+        accessToken: data.data.accessToken,
+        refreshToken: data.data.refreshToken || refreshToken,
+        expiresIn
+      };
+    } catch (error) {
+      log?.error?.("TOKEN_REFRESH", "Error refreshing CodeBuddy token", {
+        error: safeRefreshError(error)
       });
       return null;
     }
-
-    const data = await response.json();
-    if (data.code !== 0 || !data.data?.accessToken) {
-      log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no token", {
-        code: data.code,
-        msg: safeRefreshError(data.msg)
-      });
-      return null;
-    }
-
-    log?.info?.("TOKEN_REFRESH", "Successfully refreshed CodeBuddy token", {
-      hasNewAccessToken: !!data.data.accessToken,
-      hasNewRefreshToken: !!data.data.refreshToken,
-      expiresIn: data.data.expiresIn
-    });
-
-    return {
-      accessToken: data.data.accessToken,
-      refreshToken: data.data.refreshToken || refreshToken,
-      expiresIn: data.data.expiresIn
-    };
   }, log, proxyOptions);
 }

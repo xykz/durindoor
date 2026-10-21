@@ -167,6 +167,15 @@ export const REFRESH_LEAD_MS = Object.fromEntries(
   Object.entries(PROVIDER_OAUTH).filter(([, o]) => o.refreshLeadMs).map(([id, o]) => [id, o.refreshLeadMs])
 );
 
+// === CodeBuddy (Tencent) ===
+// Refresh responses do not always carry expiresIn. Fall back to the same 24h
+// lifetime the device-code login path already assumes, so expiresAt advances
+// and lastRefreshAt gets stamped on every successful rotation.
+export const CODEBUDDY_DEFAULT_TOKEN_LIFETIME_S = 86400;
+// Business code returned with HTTP 401 when the stored refresh token is dead.
+// Only a fresh device-code login can recover from it.
+export const CODEBUDDY_INVALID_REFRESH_CODE = 12153;
+
 // OAuth endpoints
 export const OAUTH_ENDPOINTS = {
   google: { token: "https://oauth2.googleapis.com/token", auth: "https://accounts.google.com/o/oauth2/auth" },
