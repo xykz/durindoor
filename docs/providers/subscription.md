@@ -67,6 +67,17 @@ DurinDoor tries Connection B for the same provider and model
 If all OpenAI connections fail, combo fallback may try the next model
 ```
 
+## Token Refresh Policy
+
+Most OAuth providers refresh on a short lead before the access token expires (the default is 5 minutes, raised to 30 minutes by the background scheduler). Two `oauth` registry fields change that per provider:
+
+- `refreshLeadMs` — how far ahead of access-token expiry the background scheduler refreshes.
+- `maxRefreshAgeMs` — force a refresh once `lastRefreshAt` is older than this, regardless of how much access-token life remains. This is the "renew on use" knob: a provider that mints a new refresh token on every renewal can reset a bounded refresh-token lifetime by rotating at least once per window. `trackRefreshAt: true` keeps `lastRefreshAt` written after each refresh so the check is meaningful.
+
+### CodeBuddy CN anti-sign-out renewal
+
+`codebuddy-cn` declares `maxRefreshAgeMs: 24h` and `trackRefreshAt: true` (no `refreshLeadMs`). CodeBuddy's access token lives ~28 days but its refresh token only ~30, so an idle account can lose the grant before the ~5-minute expiry lead ever fires. WorkBuddy's own client renews each time it starts, and each renewal mints a fresh 30-day refresh-token window; the age-based policy mirrors that by rotating the grant once it is a day old on its next use. A legacy connection with no `lastRefreshAt` counts as stale, so its first use renews it and back-fills the stamp. `refreshCodebuddyToken` stamps `lastRefreshAt` on every successful refresh — required because the main chat path persists only the fields the refresh result carries. See `open-sse/services/tokenRefresh/providers.js` (`refreshCodebuddyToken`), `open-sse/services/oauthCredentialManager.js` (`shouldRefreshCredentials`), and the registry entry `open-sse/providers/registry/codebuddy-cn.js`.
+
 ## Credential Safety
 
 - Do not expose the dashboard to the public internet without changing the initial password.

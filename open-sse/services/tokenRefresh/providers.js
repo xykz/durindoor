@@ -749,6 +749,12 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
         accessToken,
         refreshToken: replacementRefreshToken || refreshToken
       };
+      // Stamp the refresh time so age-based renewal (oauth.maxRefreshAgeMs) can
+      // tell when this grant was last rotated. The main chat path
+      // (refreshAndUpdateCredentials) persists only the fields the result
+      // carries and never recomputes lastRefreshAt, so without this every
+      // request would re-refresh a still-valid ~28-day token.
+      result.lastRefreshAt = new Date().toISOString();
       const expiresIn = codebuddyExpiresIn(token?.expiresIn);
       const expiresAt = expiresIn === null ? codebuddyExpiresAt(token?.expiresAt) : null;
       if (expiresIn !== null) result.expiresIn = expiresIn;

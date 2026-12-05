@@ -305,4 +305,21 @@ describe("refreshCodebuddyToken (CN)", () => {
     expect(result).toBeNull();
     expect(proxyAwareFetchMock).not.toHaveBeenCalled();
   });
+
+  // Age-based renewal (oauth.maxRefreshAgeMs) decides from lastRefreshAt whether
+  // a still-valid grant should be rotated. The main chat path persists only the
+  // fields this result carries, so the result itself must stamp lastRefreshAt —
+  // otherwise a 28-day token that is "a day old" is re-refreshed on every call.
+  it("stamps lastRefreshAt so age-based renewal never re-refreshes a valid grant", async () => {
+    const before = Date.now();
+    queueJsonResponse({ code: 0, data: { accessToken: "cbcn-stamp-access", expiresIn: 3600 } });
+
+    const result = await refreshCodebuddyToken("cbcn-stamp-case", null);
+
+    expect(result).toMatchObject({ accessToken: "cbcn-stamp-access", expiresIn: 3600 });
+    expect(typeof result.lastRefreshAt).toBe("string");
+    const stamped = new Date(result.lastRefreshAt).getTime();
+    expect(Number.isFinite(stamped)).toBe(true);
+    expect(stamped).toBeGreaterThanOrEqual(before);
+  });
 });
