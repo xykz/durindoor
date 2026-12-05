@@ -239,6 +239,54 @@ POST /v1/moderations
 
 Use these only with providers that support the selected modality.
 
+## CodeBuddy CN Account Export
+
+`GET /v1/codebuddy-cn/accounts` (also served at `/api/v1/codebuddy-cn/accounts`) returns every active CodeBuddy CN OAuth sign-in stored in this gateway, **with plaintext credentials**, in a versioned shape a CodeBuddy-compatible client can import.
+
+```bash
+curl http://localhost:20128/v1/codebuddy-cn/accounts \
+  -H "Authorization: Bearer $DURINDOOR_API_KEY"
+```
+
+Authorization matches the rest of `/v1/*`: any active gateway API key (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, or `?key=`), or the machine's CLI token (`x-9r-cli-token`). An unauthorized request returns `401 {"error":"Unauthorized"}` whether the credential was absent or invalid — the route is not usable to probe for account presence.
+
+```json
+{
+  "version": 1,
+  "accounts": [
+    {
+      "id": "3e2ba41c917fb5c5",
+      "label": "13360580715",
+      "endpoint": "https://copilot.tencent.com",
+      "domain": null,
+      "uid": null,
+      "enterpriseId": null,
+      "accessToken": "<redacted>",
+      "refreshToken": "<redacted>",
+      "expiresAt": "2026-12-29T16:53:23.033Z",
+      "lastRefreshAt": null
+    }
+  ]
+}
+```
+
+| Field | Source | Nullable |
+| --- | --- | --- |
+| `id` | `sha256(connection.id)` truncated to 16 lowercase hex — stable per connection, and opaque so the internal row id is not published | no |
+| `label` | Connection name, falling back to its email, then `""` | no (may be empty) |
+| `endpoint` | Per-connection `providerSpecificData.baseUrl`, else the registry `oauth.baseUrl` (`https://copilot.tencent.com`) | no |
+| `domain` | `providerSpecificData.domain` | yes |
+| `uid` | `providerSpecificData.uid` | yes |
+| `enterpriseId` | `providerSpecificData.enterpriseId` | yes |
+| `accessToken` | Stored (decrypted) access token; `""` when absent | no (may be empty) |
+| `refreshToken` | Stored (decrypted) refresh token; `""` when absent | no (may be empty) |
+| `expiresAt` | Connection `expiresAt`, normalized to ISO-8601 | yes |
+| `lastRefreshAt` | Connection `lastRefreshAt`, normalized to ISO-8601 | yes |
+
+Only `provider = "codebuddy-cn"`, `authType = "oauth"`, non-disabled connections are exported, in priority order. An account holding only a refresh token is included — it is still usable by the consumer. `domain` / `uid` / `enterpriseId` are usually `null`, because the device-code sign-in flow does not capture an identity; they are populated only if something stored them on the connection.
+
+> **This response is equivalent to full account takeover.** Calls are not cached (`Cache-Control: no-store`) and no wildcard CORS header is sent, so a browser on another origin cannot read the body. Issue a dedicated API key for the integrating third party and run it over a trusted network. Refresh and renewal policy for these accounts is described in `docs/providers/subscription.md` § "Token Refresh Policy".
+
 ## Health
 
 ```bash
