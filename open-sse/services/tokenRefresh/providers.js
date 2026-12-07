@@ -652,9 +652,17 @@ export async function refreshCopilotToken(githubAccessToken, log, proxyOptions =
 // refresh token carried in the X-Refresh-Token header (not a form body), plus
 // X-Auth-Refresh-Source: plugin and X-Domain: <endpoint host>. This mirrors
 // `refreshSession` in the official @tencent-ai/codebuddy-code CLI: no
-// Authorization header, an empty `{}` body, only `data.data` presence checked,
-// and 401/403 treated as a dead grant (re-auth) rather than a transient blip.
+// Authorization header, an empty `{}` body, only `data.data` presence checked.
 // Success envelope: { code: 0, data: <token> }.
+//
+// Where this deliberately departs from the official client: it treats a bare
+// 401/403 as a dead grant, which is right for a CLI that then tells the user to
+// log in again, and wrong for a gateway holding two dozen accounts. A bare 401
+// here pins the row to reauth_required, and an account pinned that way is never
+// retried. Only a body-level proof classifies as dead (invalid_grant / expired /
+// reused / invalidated, or 200 + code 0 + no token); every other answer returns
+// `transient_refresh_failure` and holds the account for a bounded backoff
+// without touching the row. See open-sse/services/refreshFailureBuffer.js.
 const CODEBUDDY_FALLBACK_DOMAIN = "copilot.tencent.com";
 
 // The official client derives X-Domain from the configured endpoint authority
@@ -713,7 +721,18 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
       if (!response.ok) {
         const errorText = await response.text();
         const failure = classifyOAuthRefreshError(errorText, response.status);
-        if (failure.permanent || response.status === 401 || response.status === 403) {
+        // `failure.permanent` is the ONLY proof a refresh token is dead: the
+        // body says invalid_grant / refresh_token_expired / _reused / _invalidated.
+        //
+        // A bare 401/403 is not proof, even though the official CLI treats it as
+        // one — a CLI is a single session on the user's own machine and could
+        // ask them to log in again; a gateway holds two dozen accounts, and a
+        // connection pinned to reauth_required is never retried. A 401 there can
+        // be a gateway still holding the request, a revoked *access* token, or a
+        // per-request rejection. Those go to `transient_refresh_failure`, which
+        // holds the account for a bounded backoff and leaves the row untouched
+        // (open-sse/services/refreshFailureBuffer.js).
+        if (failure.permanent) {
           log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token rejected. Re-auth required.", {
             status: response.status,
             code: safeRefreshError(failure.code)
@@ -726,7 +745,7 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
           error: safeRefreshError(errorText),
           code: safeRefreshError(failure.code)
         });
-        return null;
+        return { error: "transient_refresh_failure", code: failure.code, status: response.status };
       }
 
       const payload = await response.json();
@@ -737,11 +756,16 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
       const token = envelope !== null && isObject(envelope) && !Array.isArray(envelope) ? envelope : payload;
       const accessToken = isString(token?.accessToken) ? token.accessToken.trim() : "";
       if (!accessToken) {
+        // 200 + code 0 + no token is CodeBuddy's "I don't know this refresh
+        // token" answer: the grant is dead, not the network. A non-zero code or
+        // an explanatory msg means the upstream said why, and that reason was
+        // already handled above only for HTTP failures — here it is still an
+        // answer about the token, so keep it as proof too.
         log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no access token", {
           code: payload?.code,
           msg: safeRefreshError(payload?.msg)
         });
-        return null;
+        return { error: "unrecoverable_refresh_error", code: payload?.code ?? "" };
       }
 
       const replacementRefreshToken = isString(token?.refreshToken) ? token.refreshToken.trim() : "";

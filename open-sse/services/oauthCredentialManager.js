@@ -8,9 +8,10 @@ import { serializeRefresh } from "./refreshSerializer.js";
 import { PROVIDER_OAUTH } from "../providers/index.js";
 import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
 import { digestMemoryKey } from "../utils/memoryKey.js";
+import { isRefreshFailureHeld } from "./refreshFailureBuffer.js";
 
 // Single source: codex.oauth.maxRefreshAgeMs (8 days) — proactive refresh window
-import { isNumber, isObject } from "../../src/shared/utils/typeChecks.js";
+import { isNumber, isObject, isString } from "../../src/shared/utils/typeChecks.js";
 export const CODEX_MAX_REFRESH_AGE_MS = PROVIDER_OAUTH["codex"]?.maxRefreshAgeMs;
 
 const refreshLocks = new Map();
@@ -70,17 +71,105 @@ export function isCodexRefreshStale(credentials, nowMs = Date.now(), maxAgeMs = 
   return !lastRefreshMs || nowMs - lastRefreshMs >= maxAgeMs;
 }
 
+/**
+ * The credential's own lifetime in ms, from the access token's JWT `iat`/`exp`
+ * claims. Returns 0 when the token is not a readable JWT (opaque tokens have no
+ * claims to read) — 0 means "unknown", never "short-lived".
+ *
+ * Ports magpie-plugins' `lifeOf` (packages/workbuddy/index.mjs).
+ *
+ * @param {object|null} credentials
+ * @returns {number}
+ */
+export function getCredentialTokenLifeMs(credentials) {
+  const claims = readAccessTokenClaims(credentials);
+  const iat = Number(claims?.iat);
+  const exp = Number(claims?.exp);
+  return iat > 0 && exp > iat ? (exp - iat) * 1000 : 0;
+}
+
+function readAccessTokenClaims(credentials) {
+  const token = credentials?.accessToken;
+  if (!isString(token) || token.length === 0) return null;
+  const segment = token.split(".")[1];
+  if (!segment) return null;
+  try {
+    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const json =
+      typeof Buffer !== "undefined"
+        ? Buffer.from(normalized, "base64").toString("utf8")
+        : atob(normalized);
+    const claims = JSON.parse(json);
+    return isObject(claims) ? claims : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the age-based renewal policy may fire for this credential.
+ *
+ * `oauth.maxRefreshAgeMs` is deliberately conservative (a day for CodeBuddy CN)
+ * and assumes every renewal mints a refresh token with a fresh multi-week
+ * window. When the access token's real lifetime is short, that assumption is
+ * wrong in both directions: the renewal buys almost nothing, and each one
+ * spends a single-use refresh token — the resource a rotation race revokes.
+ *
+ * So the age rule only applies once the token has been seen to live at least
+ * twice the renewal interval (mirrors magpie's `lifeOf(a) >= LONG_MS` guard,
+ * where `LONG_MS = 2 * AHEAD_MS`). An opaque token (lifetime 0 / unknown)
+ * keeps the previous unconditional behaviour so opaque-issuer providers are not
+ * silently switched off.
+ *
+ * @param {object|null} credentials
+ * @param {number} maxAgeMs
+ * @returns {boolean}
+ */
+export function ageRenewalApplies(credentials, maxAgeMs) {
+  if (!maxAgeMs || maxAgeMs <= 0) return false;
+  const lifeMs = getCredentialTokenLifeMs(credentials);
+  return lifeMs === 0 || lifeMs >= 2 * maxAgeMs;
+}
+
+/**
+ * Whether a provider opted into the bounded refresh-failure backoff
+ * (`oauth.refreshFailureBackoff`). See ./refreshFailureBuffer.js.
+ *
+ * @param {string} provider
+ * @returns {boolean}
+ */
+export function providerBacksOffRefreshFailures(provider) {
+  return PROVIDER_OAUTH[provider]?.refreshFailureBackoff === true;
+}
+
 export function shouldRefreshCredentials(provider, credentials, nowMs = Date.now()) {
   if (!credentials) return false;
+
+  // `held` marks a refresh that failed without proving the grant dead (5xx,
+  // timeout, network). It gates the age-based renewal only — that one would
+  // otherwise retry on the very next tick with the same single-use refresh
+  // token, which is how a blip turns into a sign-out. The row is never touched.
+  // See ./refreshFailureBuffer.js for why a plain 401 must not count as proof.
+  //
+  // The expiry lead below is deliberately NOT gated: an access token about to
+  // stop working must still renew, or the backoff would cost a request.
+  const maxAgeMs = PROVIDER_OAUTH[provider]?.maxRefreshAgeMs;
+  const held = providerBacksOffRefreshFailures(provider) && isRefreshFailureHeld(credentials.connectionId, nowMs);
 
   const expiresAtMs = getCredentialExpiryMs(credentials);
   if (expiresAtMs !== null && expiresAtMs - nowMs < getRefreshLeadMs(provider)) {
     return true;
   }
 
-  // Proactive stale refresh for providers declaring oauth.maxRefreshAgeMs (e.g. codex)
-  const maxAgeMs = PROVIDER_OAUTH[provider]?.maxRefreshAgeMs;
-  if (maxAgeMs && credentials.refreshToken && isCodexRefreshStale(credentials, nowMs, maxAgeMs)) {
+  // Proactive stale refresh for providers declaring oauth.maxRefreshAgeMs (e.g. codex).
+  // Gated last, after the expiry lead: see the backoff note above.
+  if (
+  maxAgeMs &&
+  !held &&
+  credentials.refreshToken &&
+  ageRenewalApplies(credentials, maxAgeMs) &&
+  isCodexRefreshStale(credentials, nowMs, maxAgeMs))
+  {
     return true;
   }
 

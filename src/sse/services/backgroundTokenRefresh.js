@@ -5,6 +5,7 @@ import * as log from "../utils/logger.js";
 import { getRefreshLeadMs } from "../../../open-sse/services/tokenRefresh.js";
 import { PROVIDER_OAUTH } from "../../../open-sse/config/providers.js";
 import { getCredentialExpiryMs, shouldRefreshCredentials } from "../../../open-sse/services/oauthCredentialManager.js";
+import { noteRefreshFailure, clearRefreshFailure } from "../../../open-sse/services/refreshFailureBuffer.js";
 
 /** Refresh when expiry is within 30 minutes (or the provider on-request lead, whichever larger). */
 import { isBrowser } from "../../shared/utils/typeChecks.js";
@@ -92,9 +93,43 @@ async function loadActiveConnections() {
 }
 
 async function refreshOne(connection) {
-  const { checkAndRefreshToken } = await import("./tokenRefresh.js");
-  // This fork's third parameter is proxyOptions; force is the fourth.
-  return checkAndRefreshToken(connection.provider, connection, null, { force: true });
+  // checkAndRefreshToken belongs to the request path: it swallows refresh
+  // failures and returns the credentials it started with, so its return value
+  // says nothing about whether the renewal worked. This tick needs the raw
+  // outcome, which is exactly checkAndRefreshToken's first step — call the same
+  // refreshProviderCredentials, so the backoff here is measured against the same
+  // single-use refresh token the request path spends.
+  const { refreshProviderCredentials, resolveCredentialProxyOptions } = await import(
+    "../../../open-sse/services/oauthCredentialManager.js"
+  );
+  const { updateProviderCredentials } = await import("./tokenRefresh.js");
+
+  const refreshed = await refreshProviderCredentials(
+    connection.provider,
+    connection,
+    log,
+    resolveCredentialProxyOptions(connection, null)
+  );
+  if (refreshed && (refreshed.accessToken || refreshed.apiKey || refreshed.copilotToken)) {
+    // The grant is alive, so any backoff an earlier blip earned is over.
+    clearRefreshFailure(connection.id);
+    return updateProviderCredentials(connection.id, {
+      ...refreshed,
+      existingProviderSpecificData: connection.providerSpecificData
+    });
+  }
+  // A null result (or an error object) is the "failed without proving the grant
+  // dead" case: hold the account for a growing window and leave the row alone.
+  // Going through checkAndRefreshToken instead would retry this on the very next
+  // tick, spending the same refresh token again.
+  const { failures, retryInMs } = noteRefreshFailure(connection.id);
+  log.warn("BG_TOKEN_REFRESH", "Renewal failed without proving the grant dead; backing off, row untouched", {
+    id: connection.id,
+    provider: connection.provider,
+    failures,
+    retryInMs
+  });
+  return null;
 }
 
 /**

@@ -11,10 +11,14 @@
  *   body: {}
  * and no Authorization header. The response envelope is { code: 0, data: {...} }.
  *
- * A 401/403 there means the grant itself is dead (the official client raises
- * UnauthorizedError), so it must surface as the permanent
- * `unrecoverable_refresh_error` signal instead of a silent `null` — otherwise
- * the gateway keeps a dead connection and every call fails with an opaque 401.
+ * Where this departs from the official client: it raises UnauthorizedError on a
+ * bare 401/403 and tells the user to log in again. A gateway holding many
+ * accounts cannot do that, because a connection pinned to reauth_required is
+ * never retried — so only a body-level proof (invalid_grant and friends) is
+ * reported as the permanent `unrecoverable_refresh_error`; every other answer,
+ * a bare 401/403 included, becomes `transient_refresh_failure`, which holds the
+ * account for a bounded backoff and leaves the row alone. A silent `null` is
+ * equally wrong: the request path reads it as "nothing to do".
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -189,7 +193,12 @@ describe("refreshCodebuddyToken (CN)", () => {
     expect(result).not.toHaveProperty("expiresAt");
   });
 
-  it("treats 401 as a dead grant that requires re-authentication", async () => {
+  // A bare status is not proof. `{"code":401,"msg":"refresh token expired"}`
+  // is exactly the shape a real CodeBuddy 401 takes: the envelope field is
+  // `msg`, which classifyOAuthRefreshError does not read, so there is no
+  // lifetime marker in it. Pinning reauth_required on that alone is how a
+  // healthy account gets signed out for good — the row is never retried after.
+  it("holds a bare 401 as transient instead of pinning the account", async () => {
     queueRawResponse(
       JSON.stringify({ code: 401, msg: "refresh token expired" }),
       401
@@ -198,23 +207,54 @@ describe("refreshCodebuddyToken (CN)", () => {
 
     const result = await refreshCodebuddyToken("cbcn-401-case", log);
 
-    expect(result).toEqual({ error: "unrecoverable_refresh_error", code: "" });
-    expect(isUnrecoverableRefreshError(result)).toBe(true);
+    expect(isUnrecoverableRefreshError(result)).toBe(false);
+    expect(result).toMatchObject({ error: "transient_refresh_failure", status: 401 });
     expect(log.error).toHaveBeenCalledWith(
       "TOKEN_REFRESH",
-      "CodeBuddy refresh token rejected. Re-auth required.",
+      "Failed to refresh CodeBuddy token",
       expect.objectContaining({ status: 401 })
     );
   });
 
-  it("treats 403 as a dead grant that requires re-authentication", async () => {
+  it("holds a bare 403 as transient instead of pinning the account", async () => {
     queueRawResponse(JSON.stringify({ error: "forbidden" }), 403);
     const log = createLog();
 
     const result = await refreshCodebuddyToken("cbcn-403-case", log);
 
+    expect(isUnrecoverableRefreshError(result)).toBe(false);
+    expect(result).toMatchObject({ error: "transient_refresh_failure", status: 403 });
+  });
+
+  // The official CLI lands here ("Response body is not JSON") and refreshes.
+  it("holds a 200 that is not JSON as transient", async () => {
+    queueRawResponse("<html>gateway</html>", 200);
+
+    const result = await refreshCodebuddyToken("cbcn-html-200-case", null);
+
+    expect(result).toMatchObject({ error: "transient_refresh_failure" });
+  });
+
+  // ...and here ("Token refresh response is missing data.data"), which the
+  // official client treats as an expired sign-in.
+  it("pins an empty 200 envelope as a dead grant", async () => {
+    queueRawResponse("", 200);
+
+    const result = await refreshCodebuddyToken("cbcn-empty-200-case", null);
+
     expect(isUnrecoverableRefreshError(result)).toBe(true);
-    expect(result.code).toBe("forbidden");
+  });
+
+  it("pins a revoked refresh token even when the status is 401", async () => {
+    queueRawResponse(
+      JSON.stringify({ error: "invalid_grant", error_description: "refresh token revoked" }),
+      401
+    );
+
+    const result = await refreshCodebuddyToken("cbcn-401-invalid-grant-case", null);
+
+    expect(isUnrecoverableRefreshError(result)).toBe(true);
+    expect(result.code).toBe("invalid_grant");
   });
 
   it("treats invalid_grant as a permanent refresh failure", async () => {
@@ -229,13 +269,13 @@ describe("refreshCodebuddyToken (CN)", () => {
     expect(result.code).toBe("invalid_grant");
   });
 
-  it("returns null for a transient server error so the caller can retry", async () => {
+  it("returns a transient failure for a server error so the caller can retry", async () => {
     queueRawResponse(JSON.stringify({ error: "server_error" }), 500);
     const log = createLog();
 
     const result = await refreshCodebuddyToken("cbcn-500-case", log);
 
-    expect(result).toBeNull();
+    expect(result).toMatchObject({ error: "transient_refresh_failure", status: 500 });
     expect(log.error).toHaveBeenCalledWith(
       "TOKEN_REFRESH",
       "Failed to refresh CodeBuddy token",
@@ -243,13 +283,15 @@ describe("refreshCodebuddyToken (CN)", () => {
     );
   });
 
-  it("returns null when the response carries no access token", async () => {
+  // 200 + code 0 + no token is the upstream saying "I do not know this refresh
+  // token", which is an answer about the grant, not about the network.
+  it("pins a 200 envelope that carries no access token", async () => {
     queueJsonResponse({ code: 0, data: { refreshToken: "cbcn-refresh-only" } });
     const log = createLog();
 
     const result = await refreshCodebuddyToken("cbcn-no-access-case", log);
 
-    expect(result).toBeNull();
+    expect(isUnrecoverableRefreshError(result)).toBe(true);
     expect(log.error).toHaveBeenCalledWith(
       "TOKEN_REFRESH",
       "CodeBuddy token refresh returned no access token",

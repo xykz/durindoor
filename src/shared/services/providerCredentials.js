@@ -2,6 +2,8 @@ import { getProviderConnectionById, updateProviderConnection } from "@/lib/local
 import { getExecutor } from "open-sse/executors/index.js";
 import { serializeRefresh } from "open-sse/services/refreshSerializer.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
+import { providerBacksOffRefreshFailures } from "open-sse/services/oauthCredentialManager.js";
+import { noteRefreshFailure, clearRefreshFailure } from "open-sse/services/refreshFailureBuffer.js";
 import {
   providerRefreshContext,
   providerRefreshContextMatches } from
@@ -206,6 +208,12 @@ async function persistReauthRequired(connection, expectedRefreshContext, updateP
   // already rotated the tokens is left untouched. errorCode:"REAUTH" is the
   // sentinel the fallback-state clear guards honour so ordinary request success
   // cannot silently flip it back to "active".
+  //
+  // This is the ONLY place a refresh failure is allowed to change durable state,
+  // and it runs only for `unrecoverable_refresh_error` / `invalid_grant` — the
+  // errors that mean the issuer refused the refresh token itself. A failure that
+  // proves nothing (5xx, timeout, network, plain 401) goes through
+  // ./noteUnprovenRefreshFailure instead, which never writes.
   try {
     await updateProviderConnectionImpl(
       connection.id,
@@ -252,6 +260,35 @@ wait,
   throw reauthorizationError();
 }
 
+/**
+ * Record a refresh failure that did not prove the grant dead and let the
+ * provider-specific backoff decide when the next attempt happens.
+ *
+ * Nothing is written to the row: the account keeps whatever state it had, which
+ * is the point. The alternative (returning the connection and letting the very
+ * next tick or request retry) burns a single-use refresh token per attempt;
+ * pinning `reauth_required` would sign a healthy account out over a 502.
+ * See open-sse/services/refreshFailureBuffer.js.
+ *
+ * @param {object} connection
+ * @param {string} reason
+ * @param {object} log
+ */
+async function noteUnprovenRefreshFailure(connection, reason, log) {
+  const provider = connection?.provider;
+  if (!providerBacksOffRefreshFailures(provider)) return;
+  const { failures, retryInMs } = noteRefreshFailure(connection?.id);
+  try {
+    log?.warn?.("TOKEN_REFRESH", `${provider} refresh failed without proving the grant dead; holding the account`, {
+      connectionId: connection?.id,
+      reason,
+      failures,
+      retryInMs
+    });
+  } catch {
+
+    // Logging must never turn a backoff into a thrown refresh.
+  }}
 /**
  * Refresh one provider connection without coupling shared workers to an API
  * route. Stored credentials change only when the provider returns an explicit
@@ -328,12 +365,14 @@ proxyOptions = null,
       );
     }
     if (!refreshResult) {
+      await noteUnprovenRefreshFailure(connection, "refresh returned no result", log);
       if (connection.accessToken) return { connection, refreshed: false };
       throw reauthorizationError();
     }
 
     if (!isObject(refreshResult) || Array.isArray(refreshResult)) throw malformedRefreshResult();
     if (Object.hasOwn(refreshResult, "error")) {
+      await noteUnprovenRefreshFailure(connection, `refresh returned ${String(refreshResult.error)}`, log);
       if (connection.accessToken) return { connection, refreshed: false };
       throw reauthorizationError();
     }
@@ -424,6 +463,10 @@ proxyOptions = null,
     const structured = commit && isObject(commit) && Object.hasOwn(commit, "connection") ?
     commit :
     { applied: true, connection: commit };
+    // A renewal that reached here produced a usable access token, whether or not
+    // it changed anything worth persisting: the grant is alive, so any backoff
+    // the issuer's earlier blip earned is over.
+    if (providerBacksOffRefreshFailures(connection.provider)) clearRefreshFailure(connection.id);
     const fallback = {
       ...connection,
       ...updateData,

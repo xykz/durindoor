@@ -81,6 +81,14 @@ export default {
     // not this age-based check.
     maxRefreshAgeMs: 24 * 60 * 60 * 1000,
     trackRefreshAt: true,
+    // A failed renewal that did NOT prove the grant dead (5xx, timeout, network;
+    // a plain 401/403 counts as unproven too — see tokenRefresh/providers.js)
+    // must not be retried on the next tick, and must not pin the account either.
+    // Hold it for an exponentially growing window (1 min, doubling, cap 30 min)
+    // and leave the row untouched. Without this the two available outcomes were
+    // "pin reauth_required on a blip" and "treat it as a no-op", i.e. spend the
+    // same single-use refresh token again on the next tick.
+    refreshFailureBackoff: true,
   },
   features: {
     usage: true,
