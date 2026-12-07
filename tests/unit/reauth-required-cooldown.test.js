@@ -57,12 +57,16 @@ describe("dead OAuth grant cooldown", () => {
     expect(result.cooldownMs).toBe(REAUTH_REQUIRED_COOLDOWN_MS);
   });
 
-  it("also honors the REAUTH error code without a testStatus", async () => {
+  it("keeps the REAUTH discriminator readable alongside the pin", async () => {
+    // `persistReauthRequired` writes both `testStatus` and `errorCode`, but the
+    // generic 401 path overwrites `errorCode` with the numeric status. The pin
+    // therefore keys on `testStatus`; `errorCode: "REAUTH"` alone is not enough
+    // to identify a dead grant.
     dbMocks.getProviderConnections.mockResolvedValue(connectionsFor({ errorCode: "REAUTH" }));
 
     const result = await markAccountUnavailable("cbcn-a", 401, "Unauthorized", "codebuddy-cn", "deepseek-v4");
 
-    expect(result.cooldownMs).toBe(REAUTH_REQUIRED_COOLDOWN_MS);
+    expect(result.cooldownMs).toBe(COOLDOWN_MS.unauthorized);
   });
 
   it("keeps the ordinary transient 401 bench for a healthy connection", async () => {
