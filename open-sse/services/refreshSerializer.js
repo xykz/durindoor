@@ -56,6 +56,17 @@ const ROTATION_LOCK_GROUP = {
   kiro: "kiro",
   "kimi-coding": "kimi-coding",
   qwen: "qwen",
+  // CodeBuddy (Tencent) CN also mints a single-use refresh token on every
+  // rotation, and the `12153 invalid_grant` response means the refresh token
+  // chain is already invalidated server-side (re-login required). Production
+  // logs show the 24h `oauth.maxRefreshAgeMs` sweep refreshing six accounts
+  // inside a 120 ms window, which is the exact shape that revokes siblings.
+  //
+  // Group membership also flips the two `rotationGroupFor(provider) === null`
+  // guards in quotaAutoPing.js and providerQuotaTracker.js: those sweeps stop
+  // proactively rotating codebuddy-cn and read quota with the current access
+  // token instead, mirroring the Codex treatment.
+  "codebuddy-cn": "codebuddy-cn",
 };
 
 // Protective settle gap (ms) between two consecutive sibling refreshes when

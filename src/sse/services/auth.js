@@ -8,7 +8,7 @@ import { MEMORY_CONFIG } from "open-sse/config/runtimeConfig.js";
 import { isApiKeyExpired } from "@/shared/utils/apiKeyExpiry";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isAntigravityCapacityError, isRecoverableCloudCodeProject403, buildModelLockUpdate, getActiveModelLockUntil, isPassthroughConnectionWideError } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS, RESET_COOLDOWN_CAP_MS } from "open-sse/config/errorConfig.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, REAUTH_REQUIRED_COOLDOWN_MS, RESET_COOLDOWN_CAP_MS } from "open-sse/config/errorConfig.js";
 import { describeProviderError } from "open-sse/utils/error.js";
 import { AI_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS, resolveProviderId, resolveProviderRpm } from "@/shared/constants/providers.js";
 import { PROVIDERS } from "open-sse/providers/index.js";
@@ -1217,6 +1217,15 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     newBackoffLevel = 0;
   } else {
     ({ shouldFallback, cooldownMs, newBackoffLevel } = fallbackResult);
+    // A proven-dead OAuth grant (persistReauthRequired pins testStatus
+    // "reauth_required") is not a transient 401: only a fresh OAuth login revives
+    // it. The generic 2-minute 401 bench would put it back into selection every
+    // two minutes, re-attempting a refresh the upstream already refused.
+    if (shouldFallback && conn?.testStatus === "reauth_required") {
+      cooldownMs = Math.max(cooldownMs, REAUTH_REQUIRED_COOLDOWN_MS);
+      newBackoffLevel = 0;
+      log.warn("AUTH", `${connectionId.slice(0, 8)} reauth_required; benching for ${REAUTH_REQUIRED_COOLDOWN_MS}ms [${status}]`);
+    }
     if (shouldFallback) {
       const staticRetry = await resolveStaticRetryCooldown(provider, cooldownMs);
       cooldownMs = staticRetry.cooldownMs;

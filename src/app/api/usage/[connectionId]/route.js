@@ -19,6 +19,19 @@ function isAuthExpiredMessage(usage) {
   return AUTH_EXPIRED_PATTERNS.some((p) => msg.includes(p));
 }
 
+// A dead OAuth grant only comes back through a fresh login, so the usage UI
+// must say "reconnect" instead of "HTTP 401" — otherwise the card looks like a
+// transient failure and the operator keeps retrying a token that cannot work.
+const REAUTH_ERROR_CODES = new Set(["PROVIDER_REAUTH_REQUIRED"]);
+
+function reauthResponse(provider) {
+  return Response.json({
+    error: "OAuth session expired. Reconnect this account.",
+    errorCode: "REAUTH",
+    provider
+  }, { status: 401 });
+}
+
 async function backfillCursorIdentity(connection) {
   return backfillCursorConnectionIdentity(connection);
 }
@@ -72,6 +85,9 @@ export async function GET(request, { params }) {
       } catch (refreshError) {
         const safeMessage = sanitizeErrorMessage(refreshError?.message || refreshError);
         console.error(`[Usage API] Credential refresh failed: ${safeMessage}`);
+        if (REAUTH_ERROR_CODES.has(refreshError?.code)) {
+          return reauthResponse(connection.provider);
+        }
         return Response.json({
           error: `Credential refresh failed: ${safeMessage}`
         }, { status: 401 });
@@ -133,6 +149,9 @@ export async function GET(request, { params }) {
         console.warn(
           `[Usage] ${connection.provider}: force refresh failed: ${sanitizeErrorMessage(retryError?.message || retryError)}`,
         );
+        if (REAUTH_ERROR_CODES.has(retryError?.code)) {
+          return reauthResponse(connection.provider);
+        }
       }
     }
 

@@ -78,6 +78,24 @@ Most OAuth providers refresh on a short lead before the access token expires (th
 
 `codebuddy-cn` declares `maxRefreshAgeMs: 24h` and `trackRefreshAt: true` (no `refreshLeadMs`). CodeBuddy's access token lives ~28 days but its refresh token only ~30, so an idle account can lose the grant before the ~5-minute expiry lead ever fires. WorkBuddy's own client renews each time it starts, and each renewal mints a fresh 30-day refresh-token window; the age-based policy mirrors that by rotating the grant once it is a day old on its next use. A legacy connection with no `lastRefreshAt` counts as stale, so its first use renews it and back-fills the stamp. `refreshCodebuddyToken` stamps `lastRefreshAt` on every successful refresh — required because the main chat path persists only the fields the refresh result carries. See `open-sse/services/tokenRefresh/providers.js` (`refreshCodebuddyToken`), `open-sse/services/oauthCredentialManager.js` (`shouldRefreshCredentials`), and the registry entry `open-sse/providers/registry/codebuddy-cn.js`.
 
+The daily renewal is evaluated in **two places**, not one:
+
+- On the request path, by `refreshAndUpdateCredentials` (`src/shared/services/providerCredentials.js`).
+- In the background scheduler, because `selectConnectionsNeedingRefresh` (`src/sse/services/backgroundTokenRefresh.js`) also keeps any row `shouldRefreshCredentials` calls due. Expiry-only selection left an account that was never used silently unprotected, which is precisely when a ~30-day refresh token lapses.
+
+### Refresh rotation groups
+
+Providers whose renewal mints a **single-use** refresh token must be listed in `ROTATION_LOCK_GROUP` (`open-sse/services/refreshSerializer.js`). A provider without a group entry lets the background scheduler, the dashboard usage poller, the quota sweeps and the chat path POST sibling refresh tokens at the same instant; the vendor treats the second presentation as replay and revokes the family. `codebuddy-cn` has its own lane for this reason. Group membership also turns off the proactive quota sweeps in `quotaAutoPing` and `providerQuotaTracker`, which skip grouped providers and read quota with the current access token instead.
+
+The dashboard `Refresh All` fan-out is bounded as well: `refreshProviderQuotas` (`src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js`) runs at most `QUOTA_FETCH_CONCURRENCY` requests at a time with a `QUOTA_FETCH_STAGGER_MS` start gap, and isolates a failed connection instead of rejecting the batch.
+
+### Re-authentication state
+
+A refresh the upstream proves dead is pinned to `testStatus: "reauth_required"` / `errorCode: "REAUTH"` with the token fields intact (see `persistReauthRequired`). Only a fresh login clears it. Two behaviours follow from that pin:
+
+- `markAccountUnavailable` benches the connection for `REAUTH_REQUIRED_COOLDOWN_MS` (30 minutes) instead of the generic 2-minute 401 window, so it stops being re-selected and re-attempted between operator actions.
+- The usage API answers `401 { errorCode: "REAUTH" }` with "OAuth session expired. Reconnect this account." rather than echoing the refresh error, so the dashboard card reads as "needs a reconnect" instead of a generic failure.
+
 ## Credential Safety
 
 - Do not expose the dashboard to the public internet without changing the initial password.

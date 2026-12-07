@@ -2,8 +2,9 @@
 // Fail-open everywhere: tick errors and per-connection failures never kill the interval.
 
 import * as log from "../utils/logger.js";
-import { getRefreshLeadMs } from "open-sse/services/tokenRefresh.js";
-import { getCredentialExpiryMs } from "open-sse/services/oauthCredentialManager.js";
+import { getRefreshLeadMs } from "../../../open-sse/services/tokenRefresh.js";
+import { PROVIDER_OAUTH } from "../../../open-sse/config/providers.js";
+import { getCredentialExpiryMs, shouldRefreshCredentials } from "../../../open-sse/services/oauthCredentialManager.js";
 
 /** Refresh when expiry is within 30 minutes (or the provider on-request lead, whichever larger). */
 import { isBrowser } from "../../shared/utils/typeChecks.js";
@@ -66,6 +67,18 @@ export function selectConnectionsNeedingRefresh(connections, nowMs = Date.now())
     );
 
     if (expiresAtMs - nowMs < leadMs) {
+      out.push(conn);
+      continue;
+    }
+
+    // Age-based renewal (oauth.maxRefreshAgeMs) is otherwise only evaluated on
+    // the request path, so an idle account is never rotated: CodeBuddy CN issues
+    // a ~28-day access token beside a ~30-day refresh token, and an unused grant
+    // is invalidated server-side before the expiry lead ever fires. Reuse the
+    // request-path predicate so a row with no lastRefreshAt also renews once
+    // here (and gets its stamp persisted) instead of waiting for the first use.
+    const maxAgeMs = Number(PROVIDER_OAUTH[conn.provider]?.maxRefreshAgeMs);
+    if (Number.isFinite(maxAgeMs) && maxAgeMs > 0 && shouldRefreshCredentials(conn.provider, conn, nowMs)) {
       out.push(conn);
     }
   }
