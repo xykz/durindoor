@@ -26,6 +26,7 @@ import { updateCompatibleProviderNode } from "./updateCompatibleProviderNode";
 import AddCustomModelModal from "./AddCustomModelModal";
 import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
+import BulkImportCodebuddyCnModal from "./BulkImportCodebuddyCnModal";
 import { getProviderThinkingLevels } from "./providerThinkingLevels";
 import { getCustomModelCapabilities } from "./customModelCapabilities";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
@@ -100,6 +101,7 @@ export default function ProviderDetailPage() {
   const [addConnectionError, setAddConnectionError] = useState("");
   const [showBulkImportCodex, setShowBulkImportCodex] = useState(false);
   const [showBulkImportGrokCli, setShowBulkImportGrokCli] = useState(false);
+  const [showBulkImportCodebuddyCn, setShowBulkImportCodebuddyCn] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showEditNodeModal, setShowEditNodeModal] = useState(false);
   const [showBulkProxyModal, setShowBulkProxyModal] = useState(false);
@@ -1907,6 +1909,11 @@ export default function ProviderDetailPage() {
                         {translate("Bulk Add")}
                       </Button>
               }
+                    {providerId === "codebuddy-cn" &&
+              <Button size="sm" icon="playlist_add" variant="secondary" onClick={() => setShowBulkImportCodebuddyCn(true)}>
+                        {translate("Import file")}
+                      </Button>
+              }
                     <Button
                 size="sm"
                 icon="add"
@@ -1985,6 +1992,17 @@ export default function ProviderDetailPage() {
               title={translate("Bulk import Grok CLI accounts from JSON")}
               className="w-full sm:w-auto">
                       {translate("Bulk Add")}
+                    </Button>
+            }
+                  {providerId === "codebuddy-cn" &&
+            <Button
+              size="sm"
+              icon="playlist_add"
+              variant="secondary"
+              onClick={() => setShowBulkImportCodebuddyCn(true)}
+              title={translate("Import a WorkBuddy desktop credential file")}
+              className="w-full sm:w-auto">
+                      {translate("Import file")}
                     </Button>
             }
                   {hasDualAuthModes ?
@@ -2243,6 +2261,12 @@ export default function ProviderDetailPage() {
       <BulkImportGrokCliModal
         isOpen={showBulkImportGrokCli}
         onClose={() => setShowBulkImportGrokCli(false)}
+        onSuccess={fetchConnections} />
+      }
+      {providerId === "codebuddy-cn" &&
+      <BulkImportCodebuddyCnModal
+        isOpen={showBulkImportCodebuddyCn}
+        onClose={() => setShowBulkImportCodebuddyCn(false)}
         onSuccess={fetchConnections} />
       }
 

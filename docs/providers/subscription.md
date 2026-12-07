@@ -27,6 +27,31 @@ Dedicated local and router provider IDs such as `lm-studio`, `vllm`, `llama-cpp`
 
 DurinDoor stores refresh metadata so it can renew tokens when the upstream provider supports refresh. Some providers limit refresh token lifetime or revoke sessions when account security changes. Reconnect the provider if refresh fails.
 
+### Import CodeBuddy CN from a WorkBuddy credential file
+
+The WorkBuddy desktop client keeps its signed-in CodeBuddy CN account in a local
+`workbuddy-desktop.info` file. `Dashboard -> Providers -> CodeBuddy CN ->
+Import file` accepts that file directly, either uploaded or pasted.
+
+The file holds exactly one token pair (`auth`), so one file yields one
+connection. `accounts` / `allAccounts` only repeat the same profile and are not
+read as extra logins.
+
+The import is deliberately **offline**: the grant is stored as-is and is never
+validated against the provider. A validation probe would spend the single-use
+refresh token of a credential that may never be used, and the vendor revokes the
+whole grant family when it sees unexpected refresh traffic. The first real chat
+request is the only thing that exercises an imported token, and a token that
+expired while the file sat on disk renews at that moment instead of being
+refused at import time.
+
+Stored fields: both tokens (encrypted at rest), `expiresAt`, `lastRefreshAt`,
+`tokenType`, `scope`, the phone number as the connection identity, and the
+profile in `providerSpecificData` (`authMethod: "desktop_file"`, `domain`,
+`uid`, `accountType`, `accountInfo`, `jwtClaims`). Tokens, phone numbers, and
+session ids are redacted from every import error. Re-importing the same account
+updates the existing connection rather than creating a duplicate.
+
 ## Add an API Key Connection
 
 1. Open `Dashboard -> Providers`.
