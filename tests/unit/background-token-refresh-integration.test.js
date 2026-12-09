@@ -1,34 +1,44 @@
 // The scheduler's own suite injects `refreshConnection`, so the default
 // `refreshOne` path — the one production actually runs — is never exercised.
-// That leaves the whole point of the feature untested: `refreshOne` must call
-// checkAndRefreshToken with force=true so a token inside the scheduler's 30m
-// lead is refreshed even though the provider's on-request lead is only 5m.
-// Without force the tick would select the connection, call through, and quietly
-// do nothing.
+// That leaves the whole point of the feature untested: `refreshOne` must renew
+// through `refreshAndUpdateCredentials`, the same commit path a request uses, so
+// a background renewal spends one refresh token and stamps the daily-renewal
+// clock instead of doing neither.
+//
+// Dependency-injection over module mocks on purpose: `refreshAndUpdateCredentials`
+// accepts `getExecutorImpl` / `getProviderConnectionByIdImpl` /
+// `updateProviderConnectionImpl`, so the real decision logic (lead, force, CAS,
+// stamp) runs while only the upstream call and the DB write are swapped.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  refreshProviderCredentials: vi.fn(),
-  updateProviderConnection: vi.fn(async () => true),
+  refreshCredentials: vi.fn(),
 }));
 
-// Mock only the network call and the DB write; the lead/force decision under
-// test stays real, as does tokenRefresh's own persistence logic.
-vi.mock("../../open-sse/services/oauthCredentialManager.js", async (importOriginal) => {
-  const actual = await importOriginal();
-  return { ...actual, refreshProviderCredentials: mocks.refreshProviderCredentials };
-});
+const {
+  runBackgroundTokenRefreshTick,
+  selectConnectionsNeedingRefresh,
+  BACKGROUND_REFRESH_LEAD_MS,
+  refreshOne,
+} = await import("../../src/sse/services/backgroundTokenRefresh.js");
+const { refreshAndUpdateCredentials } = await import("../../src/shared/services/providerCredentials.js");
 
-// Partial mock: localDb has many other exports that sibling suites rely on, and
-// replacing the whole module leaks across the run. Only the persistence call
-// this test observes is swapped out.
-vi.mock("../../src/lib/localDb.js", async (importOriginal) => {
-  const actual = await importOriginal();
-  return { ...actual, updateProviderConnection: mocks.updateProviderConnection };
-});
-
-const { runBackgroundTokenRefreshTick, selectConnectionsNeedingRefresh, BACKGROUND_REFRESH_LEAD_MS } =
-  await import("../../src/sse/services/backgroundTokenRefresh.js");
+// Resolves the DI seam refreshOne hands to the commit path.
+function stubCommit(connection) {
+  return (target, force) =>
+    refreshAndUpdateCredentials(target, force, null, {
+      getExecutorImpl: () => ({ needsRefresh: () => false, refreshCredentials: mocks.refreshCredentials }),
+      getProviderConnectionByIdImpl: async () => null,
+      updateProviderConnectionImpl: async (id, updateData) => ({
+        applied: true,
+        connection: { ...connection, id, ...updateData },
+      }),
+      now: () => Date.now(),
+      wait: async () => {},
+      reconcileDelays: [],
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+}
 const { getRefreshLeadMs } = await import("../../open-sse/services/tokenRefresh.js");
 const { shouldRefreshCredentials } = await import("../../open-sse/services/oauthCredentialManager.js");
 
@@ -37,7 +47,7 @@ const { shouldRefreshCredentials } = await import("../../open-sse/services/oauth
 const PROVIDER = "github";
 const TEN_MINUTES = 10 * 60 * 1000;
 
-function connectionExpiringIn(ms) {
+function connectionExpiringIn(ms, overrides = {}) {
   return {
     id: "conn-integration",
     connectionId: "conn-integration",
@@ -47,13 +57,13 @@ function connectionExpiringIn(ms) {
     accessToken: "old-access-token",
     expiresAt: new Date(Date.now() + ms).toISOString(),
     providerSpecificData: {},
+    ...overrides,
   };
 }
 
 describe("background refresh: real refreshOne path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.updateProviderConnection.mockResolvedValue(true);
   });
 
   // Pins the premise: if these leads ever converge, the test below stops
@@ -70,59 +80,63 @@ describe("background refresh: real refreshOne path", () => {
     expect(shouldRefreshCredentials(PROVIDER, conn)).toBe(false);
   });
 
-  it("refreshes and persists a token the on-request lead would have skipped", async () => {
-    mocks.refreshProviderCredentials.mockResolvedValue({
+  // `refreshOne` is called directly: the tick's internal inflight guard is
+  // module-wide, and sibling suites leave it set, so routing through the tick
+  // here would test the guard rather than the renewal.
+  it("refreshes a token the on-request lead would have skipped", async () => {
+    mocks.refreshCredentials.mockResolvedValue({
       accessToken: "new-access-token",
       refreshToken: "new-refresh-token",
       expiresIn: 3600,
     });
 
-    // No refreshConnection injected — this drives the real refreshOne.
-    await runBackgroundTokenRefreshTick({
-      loadConnections: async () => [connectionExpiringIn(TEN_MINUTES)],
-    });
+    // No refreshImpl injected — the real refreshOne, through the DI seam, runs
+    // the real commit logic.
+    const conn = connectionExpiringIn(TEN_MINUTES);
+    const result = await refreshOne(conn, { refreshImpl: stubCommit(conn) });
 
-    expect(mocks.refreshProviderCredentials).toHaveBeenCalledTimes(1);
-    expect(mocks.refreshProviderCredentials.mock.calls[0][0]).toBe(PROVIDER);
-
-    expect(mocks.updateProviderConnection).toHaveBeenCalledTimes(1);
-    const [connectionId, persisted] = mocks.updateProviderConnection.mock.calls[0];
-    expect(connectionId).toBe("conn-integration");
-    expect(persisted.accessToken).toBe("new-access-token");
+    expect(mocks.refreshCredentials).toHaveBeenCalledTimes(1);
+    expect(result?.accessToken).toBe("new-access-token");
   });
 
   it("still refreshes a token already inside the provider's own lead", async () => {
-    mocks.refreshProviderCredentials.mockResolvedValue({
+    mocks.refreshCredentials.mockResolvedValue({
       accessToken: "new-access-token",
       expiresIn: 3600,
     });
 
-    await runBackgroundTokenRefreshTick({
-      loadConnections: async () => [connectionExpiringIn(60 * 1000)],
-    });
+    const conn = connectionExpiringIn(60 * 1000);
+    const result = await refreshOne(conn, { refreshImpl: stubCommit(conn) });
 
-    expect(mocks.refreshProviderCredentials).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshCredentials).toHaveBeenCalledTimes(1);
+    expect(result?.accessToken).toBe("new-access-token");
   });
 
   // Selection, not force, is what keeps healthy tokens alone: force is only
   // applied to connections the scheduler already chose.
-  it("leaves a token outside the scheduler lead untouched", async () => {
-    await runBackgroundTokenRefreshTick({
-      loadConnections: async () => [connectionExpiringIn(24 * 60 * 60 * 1000)],
-    });
-
-    expect(mocks.refreshProviderCredentials).not.toHaveBeenCalled();
-    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  it("leaves a token outside the scheduler lead untouched", () => {
+    expect(selectConnectionsNeedingRefresh([connectionExpiringIn(24 * 60 * 60 * 1000)])).toHaveLength(0);
   });
 
   it("swallows an upstream refresh failure so one bad connection cannot kill the tick", async () => {
-    mocks.refreshProviderCredentials.mockRejectedValue(new Error("upstream 503"));
+    mocks.refreshCredentials.mockRejectedValue(new Error("upstream 503"));
 
-    await expect(runBackgroundTokenRefreshTick({
-      loadConnections: async () => [connectionExpiringIn(TEN_MINUTES)],
-    })).resolves.toBeUndefined();
+    const conn = connectionExpiringIn(TEN_MINUTES);
+    await expect(refreshOne(conn, { refreshImpl: stubCommit(conn) })).resolves.toBeNull();
+    expect(mocks.refreshCredentials).toHaveBeenCalledTimes(1);
+  });
 
-    expect(mocks.refreshProviderCredentials).toHaveBeenCalledTimes(1);
-    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  // A row the issuer proved dead is revived only by a fresh login, so the
+  // scheduler must not spend a refresh attempt (and a log line) on it every
+  // tick forever.
+  it("never refreshes a row pinned as reauth_required", async () => {
+    await runBackgroundTokenRefreshTick({
+      loadConnections: async () => [
+        connectionExpiringIn(TEN_MINUTES, { testStatus: "reauth_required", errorCode: "REAUTH" }),
+        connectionExpiringIn(TEN_MINUTES, { errorCode: "REAUTH" }),
+      ],
+    });
+
+    expect(mocks.refreshCredentials).not.toHaveBeenCalled();
   });
 });

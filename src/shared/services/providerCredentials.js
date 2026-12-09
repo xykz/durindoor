@@ -2,7 +2,10 @@ import { getProviderConnectionById, updateProviderConnection } from "@/lib/local
 import { getExecutor } from "open-sse/executors/index.js";
 import { serializeRefresh } from "open-sse/services/refreshSerializer.js";
 import { invalidateRefreshDedup, isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
-import { providerBacksOffRefreshFailures } from "open-sse/services/oauthCredentialManager.js";
+import {
+  providerBacksOffRefreshFailures,
+  providerKeepsSignInOnDailyRenewal } from
+"open-sse/services/oauthCredentialManager.js";
 import { noteRefreshFailure, clearRefreshFailure } from "open-sse/services/refreshFailureBuffer.js";
 import {
   providerRefreshContext,
@@ -467,6 +470,22 @@ proxyOptions = null,
     // it changed anything worth persisting: the grant is alive, so any backoff
     // the issuer's earlier blip earned is over.
     if (providerBacksOffRefreshFailures(connection.provider)) clearRefreshFailure(connection.id);
+    // `lastRefreshAt` is not a copy of what the issuer said — it is what the
+    // daily-renewal clock measures against (`maxRefreshAgeMs`). Some refreshers
+    // never report it, and the background scheduler persists through a path
+    // that does not stamp it either, so a connection could be renewed every day
+    // and still read as "never renewed": the next tick renews it again, spending
+    // a second single-use refresh token before the first day has passed.
+    // Stamping it here makes the spend and the clock the same event, whoever
+    // drove the renewal (magpie-plugins workbuddy keeps the same invariant by
+    // resetting its age from the access token it just received).
+    if (
+    updateData.lastRefreshAt === undefined &&
+    providerKeepsSignInOnDailyRenewal(connection.provider) &&
+    (updateData.accessToken || updateData.refreshToken))
+    {
+      updateData.lastRefreshAt = new Date(nowMs).toISOString();
+    }
     // The spend succeeded, so the caller's old refresh token must stop answering
     // from the reuse window before anything else reads the store. If the new
     // token could not be saved, the store still hands out the token this very

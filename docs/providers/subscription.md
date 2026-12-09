@@ -102,7 +102,9 @@ Most OAuth providers refresh on a short lead before the access token expires (th
 
 ### CodeBuddy CN anti-sign-out renewal
 
-`codebuddy-cn` declares `maxRefreshAgeMs: 24h` and `trackRefreshAt: true` (no `refreshLeadMs`). CodeBuddy's access token lives ~28 days but its refresh token only ~30, so an idle account can lose the grant before the ~5-minute expiry lead ever fires. WorkBuddy's own client renews each time it starts, and each renewal mints a fresh 30-day refresh-token window; the age-based policy mirrors that by rotating the grant once it is a day old on its next use. A legacy connection with no `lastRefreshAt` counts as stale, so its first use renews it and back-fills the stamp. `refreshCodebuddyToken` stamps `lastRefreshAt` on every successful refresh — required because the main chat path persists only the fields the refresh result carries. See `open-sse/services/tokenRefresh/providers.js` (`refreshCodebuddyToken`), `open-sse/services/oauthCredentialManager.js` (`shouldRefreshCredentials`), and the registry entry `open-sse/providers/registry/codebuddy-cn.js`, plus [Unproven refresh failures](#unproven-refresh-failures) for what happens when a renewal fails.
+`codebuddy-cn` declares `maxRefreshAgeMs: 24h` and `trackRefreshAt: true` (no `refreshLeadMs`). CodeBuddy's access token lives ~28 days but its refresh token only ~30, so an idle account can lose the grant before the ~5-minute expiry lead ever fires. WorkBuddy's own client renews each time it starts, and each renewal mints a fresh 30-day refresh-token window; the age-based policy mirrors that by rotating the grant once it is a day old on its next use. A legacy connection with no `lastRefreshAt` counts as stale, so its first use renews it and back-fills the stamp.
+
+The stamp is written by whoever commits the renewal, not by a single refresher: `refreshAndUpdateCredentials` fills `lastRefreshAt` in when the result carries a new token and the refresher left it out (`providerKeepsSignInOnDailyRenewal` marks the providers where the clock matters). Letting one refresher stamp it was not enough — the background scheduler persisted through a path that never stamped it, so a row renewed only by the tick read as "never renewed" and the next tick spent a second single-use refresh token before the first day was out. See `open-sse/services/tokenRefresh/providers.js` (`refreshCodebuddyToken`), `open-sse/services/oauthCredentialManager.js` (`shouldRefreshCredentials`), and the registry entry `open-sse/providers/registry/codebuddy-cn.js`, plus [Unproven refresh failures](#unproven-refresh-failures) for what happens when a renewal fails.
 
 The daily renewal is evaluated in **two places**, not one:
 
@@ -150,6 +152,9 @@ A refresh the upstream proves dead is pinned to `testStatus: "reauth_required"` 
 
 - `markAccountUnavailable` benches the connection for `REAUTH_REQUIRED_COOLDOWN_MS` (30 minutes) instead of the generic 2-minute 401 window, so it stops being re-selected and re-attempted between operator actions.
 - The usage API answers `401 { errorCode: "REAUTH" }` with "OAuth session expired. Reconnect this account." rather than echoing the refresh error, so the dashboard card reads as "needs a reconnect" instead of a generic failure.
+- `getProviderCredentials` drops the row from selection once the pin is older than the cooldown window (`reauthPinnedRowStillRoutable` in `src/shared/utils/connectionStatus.js`), and the background scheduler never spends a tick on it (`selectConnectionsNeedingRefresh`). Neither deactivates the row: the pin is what the dashboard shows, and a re-login clears it (`clearAccountError`).
+
+The 30-minute window is the exception, and it is deliberate. For that window the pinned row still answers requests, which is how a live traffic path finds the failure and benches it through `markAccountUnavailable` instead of the account disappearing mid-flight. After the window the row is out of rotation until someone reconnects it, which is the point: a dead grant would otherwise keep answering with its still-valid access token and then "sign itself out" when that token expired, with nothing in the log naming the cause.
 
 ### Unproven refresh failures
 
@@ -169,7 +174,7 @@ What each answer from `refreshCodebuddyToken` means now:
 
 A bare `401` is the one place this departs from the official `@tencent-ai/codebuddy-code` client, which raises `UnauthorizedError` and tells the user to log in again. That is right for one session on one machine and wrong for a gateway holding a pool: pinning is terminal until a human reconnects. Only a body-level lifetime marker counts as proof.
 
-The background scheduler holds the line too: `refreshOne` calls `refreshProviderCredentials` directly rather than `checkAndRefreshToken` (which swallows failures and returns the credentials it started with), so an unproven failure on the daily renewal is actually recorded instead of being retried on the next tick. The hold gates the age-based renewal only — a connection inside the expiry lead still renews, because its access token is about to stop working.
+The background scheduler holds the line too, and it does so by sharing the request path's commit logic rather than reimplementing it: `refreshOne` calls `refreshAndUpdateCredentials` (forced, because selection already decided the row is due). That single change fixed two divergences at once — the tick now stamps `lastRefreshAt` like a request-path renewal, and it applies the same "this failed without proving the grant dead" rules. A throw from that path is logged and turned into the same bounded hold instead of aborting the tick. The hold gates the age-based renewal only — a connection inside the expiry lead still renews, because its access token is about to stop working.
 
 ## Credential Safety
 

@@ -33,6 +33,7 @@ import { planAccountUsage } from "@/shared/services/accountUsagePlan";
 import { schedulePoolRefresh } from "@/shared/services/quotaPoolRefresh";
 import { accountStrategyAppliesTo } from "@/shared/utils/accountStrategy.js";
 import { resolvePoolRefreshIntervalMs } from "open-sse/config/quotaSelection.js";
+import { reauthPinnedRowStillRoutable } from "@/shared/utils/connectionStatus.js";
 import { quotaDecisionDiagnostic } from "open-sse/services/quota/scoring.js";
 import { isQoderQuotaExhaustedBody } from "open-sse/executors/qoder.js";
 import { isOverLimit, recordRequest, retryAfterMs } from "./rpmLimiter.js";
@@ -650,6 +651,22 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       log.warn("AUTH", `No credentials for ${provider}`);
       return null;
     }
+
+    // A grant the issuer proved dead is revived only by a fresh login
+    // (`persistReauthRequired`). Renewal already refuses it, but selection did
+    // not: the row stayed active on its current access token, answered traffic
+    // normally, and only "signed itself out" when that token ran out days
+    // later with nothing in the log. The pin can never lift on its own, so the
+    // grant is gone either way — dropping the row here says so at the moment
+    // the issuer refused it instead of handing traffic to an account that is
+    // already doomed. `clearAccountError` deletes both pin columns on a
+    // successful reconnect, so the row comes back on its own.
+    const pinnedOutIds = new Set();
+    const routableConnections = connections.filter((candidate) => {
+      if (reauthPinnedRowStillRoutable(candidate, selectionNow)) return true;
+      pinnedOutIds.add(candidate.id);
+      return false;
+    });
     // Rolling-24h per-account token totals. Needed for two things:
     //   1. the optional per-request budget filter below (codebuddy-cn), and
     //   2. round-robin balancing (codebuddy-cn) so a hot account is not latched.
@@ -659,7 +676,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     let connectionTokenTotals = null;
     if (connectionTokenBudget != null) {
       connectionTokenTotals = await getConnectionTokenTotals24h(
-        connections.map((c) => c.id),
+        routableConnections.map((c) => c.id),
         new Date(selectionNow)
       ).catch(() => null);
       if (connectionTokenTotals) {
@@ -669,7 +686,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     }
     // decolua/9router#3203: evaluate RPM without spending budget; record only final selection.
-    const eligibleBeforeRpm = connections.filter((c) => {
+    const eligibleBeforeRpm = routableConnections.filter((c) => {
       if (excludeSet.has(c.id)) return false;
       if (preferredPool && !preferredPool.has(c.id)) return false;
       if (budgetedOutIds.has(c.id)) return false;
@@ -684,12 +701,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach((c) => {
       const excluded = excludeSet.has(c.id);
+      const pinned = pinnedOutIds.has(c.id);
       const budgeted = budgetedOutIds.has(c.id);
       const locked = requestedModelLockActive(c, model, boundedModel, selectionNow);
       const quotaBlocked = quotaDecisions.get(c.id)?.skip === true;
       const rpmBlocked = isOverLimit(c.id, rpmLimit, selectionNow);
-      if (excluded || budgeted || locked || quotaBlocked || rpmBlocked) {
-        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${budgeted ? "token_budget" : ""} ${locked ? "legacy_lock" : ""} ${quotaBlocked ? `quota_${quotaDecisions.get(c.id).reason}` : ""} ${rpmBlocked ? `rpm_${rpmLimit}` : ""}`);
+      if (excluded || pinned || budgeted || locked || quotaBlocked || rpmBlocked) {
+        log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${pinned ? "reauth_required" : ""} ${budgeted ? "token_budget" : ""} ${locked ? "legacy_lock" : ""} ${quotaBlocked ? `quota_${quotaDecisions.get(c.id).reason}` : ""} ${rpmBlocked ? `rpm_${rpmLimit}` : ""}`);
       }
     });
 

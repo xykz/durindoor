@@ -52,6 +52,54 @@ describe("provider credential refresh service", () => {
     expect(deps.updateProviderConnectionImpl).not.toHaveBeenCalled();
   });
 
+  // The daily-renewal clock (`maxRefreshAgeMs`) measures `lastRefreshAt`, and
+  // every renewal path now commits through this function. If a refresher omits
+  // the stamp, the caller must still get one — otherwise the row reads as
+  // "never renewed" and the next tick spends a second single-use refresh token.
+  it("stamps lastRefreshAt for a daily-renewal provider whose refresher omits it", async () => {
+    const executor = {
+      needsRefresh: vi.fn(() => true),
+      refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "access-new", expiresIn: 60 }),
+    };
+    const deps = dependencies(executor);
+
+    await refreshAndUpdateCredentials(connection({ provider: "codebuddy-cn" }), false, null, deps);
+
+    const [, update] = deps.updateProviderConnectionImpl.mock.calls[0];
+    expect(update.lastRefreshAt).toBe("2026-01-01T00:00:00.000Z");
+  });
+
+  it("keeps the refresher's own lastRefreshAt when it reports one", async () => {
+    const executor = {
+      needsRefresh: vi.fn(() => true),
+      refreshCredentials: vi.fn().mockResolvedValue({
+        accessToken: "access-new",
+        expiresIn: 60,
+        lastRefreshAt: "2025-12-31T22:00:00.000Z",
+      }),
+    };
+    const deps = dependencies(executor);
+
+    await refreshAndUpdateCredentials(connection({ provider: "codebuddy-cn" }), false, null, deps);
+
+    const [, update] = deps.updateProviderConnectionImpl.mock.calls[0];
+    expect(update.lastRefreshAt).toBe("2025-12-31T22:00:00.000Z");
+  });
+
+  it("does not stamp lastRefreshAt for a provider renewed on demand only", async () => {
+    const executor = {
+      needsRefresh: vi.fn(() => true),
+      refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "access-new", expiresIn: 60 }),
+    };
+    const deps = dependencies(executor);
+
+    // openai has no maxRefreshAgeMs: a stamp would only be history.
+    await refreshAndUpdateCredentials(connection({ provider: "openai" }), false, null, deps);
+
+    const [, update] = deps.updateProviderConnectionImpl.mock.calls[0];
+    expect(update).not.toHaveProperty("lastRefreshAt");
+  });
+
   it("passes the full legacy credential contract and proxy policy to the executor", async () => {
     const executor = {
       needsRefresh: vi.fn(() => true),

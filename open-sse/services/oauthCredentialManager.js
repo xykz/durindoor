@@ -1,8 +1,17 @@
-import {
-  getRefreshLeadMs,
-  isUnrecoverableRefreshError,
-  refreshTokenByProvider } from
-"./tokenRefresh.js";
+// READ THE CYCLE NOTE BEFORE TOUCHING THESE IMPORTS.
+//
+// `tokenRefresh.js` imports this file back (its auth helpers live here), so
+// whichever of the two loads first gets the other's bindings mid-evaluation.
+// Re-exported values are what suffers: `getRefreshLeadMs` and
+// `TOKEN_EXPIRY_BUFFER_MS` both read `undefined` here under one load order,
+// and every expiry comparison in this file then silently disagrees with the
+// request path — which is how `codebuddy-cn-refresh-uncertainty.test.js` fails
+// only when another suite loaded the pair first. The lead is read straight
+// from `config/appConstants.js` (no cycle); `isUnrecoverableRefreshError` and
+// `refreshTokenByProvider` are hoisted function declarations, so they resolve
+// correctly no matter which side evaluates first.
+import { REFRESH_LEAD_MS } from "../config/appConstants.js";
+import { isUnrecoverableRefreshError, refreshTokenByProvider } from "./tokenRefresh.js";
 import { proxyRouteFingerprint } from "./tokenRefresh/dedup.js";
 import { serializeRefresh } from "./refreshSerializer.js";
 import { PROVIDER_OAUTH } from "../providers/index.js";
@@ -13,6 +22,18 @@ import { isRefreshFailureHeld } from "./refreshFailureBuffer.js";
 // Single source: codex.oauth.maxRefreshAgeMs (8 days) — proactive refresh window
 import { isNumber, isObject, isString } from "../../src/shared/utils/typeChecks.js";
 export const CODEX_MAX_REFRESH_AGE_MS = PROVIDER_OAUTH["codex"]?.maxRefreshAgeMs;
+
+/**
+ * How early before expiry a provider's token is renewed. Same rule as
+ * `getRefreshLeadMs` in `./tokenRefresh.js` — kept local so this module never
+ * depends on that one's re-exports (see the import note above).
+ *
+ * @param {string} provider
+ * @returns {number} milliseconds
+ */
+function refreshLeadMs(provider) {
+  return REFRESH_LEAD_MS[provider] || 5 * 60 * 1000;
+}
 
 const refreshLocks = new Map();
 
@@ -194,7 +215,7 @@ export function shouldRefreshCredentials(provider, credentials, nowMs = Date.now
   const held = providerBacksOffRefreshFailures(provider) && isRefreshFailureHeld(credentials.connectionId, nowMs);
 
   const expiresAtMs = getCredentialExpiryMs(credentials);
-  if (expiresAtMs !== null && expiresAtMs - nowMs < getRefreshLeadMs(provider)) {
+  if (expiresAtMs !== null && expiresAtMs - nowMs < refreshLeadMs(provider)) {
     return true;
   }
 
