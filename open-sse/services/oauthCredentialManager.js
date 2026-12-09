@@ -327,12 +327,12 @@ export async function refreshProviderCredentials(provider, credentials, log, pro
     // pass straight through serializeRefresh with no locking.
     //
     // The sibling-rotation read sits INSIDE the lane on purpose. This lane is
-    // the only mutex the request path, the background tick and the translator
-    // retry share — their in-flight dedup maps are separate per entry point, so
-    // a store read taken outside the lane can still see the pre-rotation row
-    // while a winner is mid-spend, conclude "nothing rotated", queue up, and
-    // then spend the token the winner just burned. Reading after acquiring the
-    // lane means every queued caller observes the winner's committed rotation.
+    // the only mutex the request path and the background tick share — their
+    // in-flight dedup maps are separate per entry point, so a store read taken
+    // outside the lane can still see the pre-rotation row while a winner is
+    // mid-spend, conclude "nothing rotated", queue up, and then spend the token
+    // the winner just burned. Reading after acquiring the lane means every
+    // queued caller observes the winner's committed rotation.
     return serializeRefresh(provider, async () => {
       const adopted = await adoptSiblingRotation(provider, credentials, loadConnection);
       if (adopted) {

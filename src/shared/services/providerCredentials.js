@@ -337,11 +337,11 @@ proxyOptions = null,
     //
     // The sibling-rotation read sits INSIDE the lane. Two requests can race off
     // one stored row, and the loser must not re-spend a token the winner
-    // burned. This lane is the only mutex shared with the background tick and
-    // the translator retry (each entry point owns a separate in-flight map), so
-    // a read taken outside it can observe the pre-rotation row while a winner
-    // is mid-spend and still decide to spend. Reading after acquiring the lane
-    // means every queued caller sees the winner's committed rotation.
+    // burned. This lane is the only mutex shared with the background tick (each
+    // entry point owns a separate in-flight map), so a read taken outside it
+    // can observe the pre-rotation row while a winner is mid-spend and still
+    // decide to spend. Reading after acquiring the lane means every queued
+    // caller sees the winner's committed rotation.
     let adoptedRotation = null;
     const refreshResult = await serializeRefresh(connection.provider, async () => {
       adoptedRotation = await adoptSiblingRotation(connection, getProviderConnectionByIdImpl);

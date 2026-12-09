@@ -1,7 +1,6 @@
 import { getProviderConnections, updateProviderConnection } from "@/lib/localDb.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { getExecutor } from "open-sse/index.js";
-import { serializeRefresh } from "open-sse/services/refreshSerializer.js";
 import { sanitizeErrorMessage } from "open-sse/utils/error.js";
 
 async function persistRefreshedCredentials(connection, newCredentials) {
@@ -79,26 +78,9 @@ export async function POST(request) {
 
     let { response } = await executor.execute({ model, body, stream, credentials, proxyOptions });
 
-    // Auto-refresh token on 401/403 and retry (same as chatCore.js).
-    //
-    // This path used to call `executor.refreshCredentials` bare: no sibling-
-    // rotation adoption, no per-credential dedup, and — because the provider
-    // was missing from ROTATION_LOCK_GROUP — no serialization. A translator
-    // request refreshing the same connection as a background tick or a
-    // dashboard poll therefore spent the single-use refresh token twice and
-    // had the issuer revoke the whole grant family. Going through
-    // `serializeRefresh` puts this spend on the same process-wide lane as
-    // every other entry, and re-reading the row afterwards lets a rotation
-    // that won the race be adopted instead of re-spent.
+    // Auto-refresh token on 401/403 and retry (same as chatCore.js)
     if (response.status === 401 || response.status === 403) {
-      const newCredentials = await serializeRefresh(provider, async () => {
-        const current = (await getProviderConnections({ provider })).find((c) => c.id === connection.id);
-        if (current && current.refreshToken !== connection.refreshToken && current.accessToken) {
-          console.info(`[Translator] ${provider}: adopting a sibling rotation instead of spending again`);
-          return { accessToken: current.accessToken, refreshToken: current.refreshToken, expiresAt: current.expiresAt };
-        }
-        return executor.refreshCredentials(credentials, console, proxyOptions);
-      });
+      const newCredentials = await executor.refreshCredentials(credentials, console, proxyOptions);
       if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         Object.assign(credentials, newCredentials);
         await persistRefreshedCredentials(connection, newCredentials);
