@@ -24,7 +24,9 @@
  *   share a lane.
  * - Different groups run fully concurrently.
  * - Providers with no group entry (Google, GitHub, etc.) are NOT serialized —
- *   their refresh_tokens are permanent and there is no cascade.
+ *   their refresh_tokens are permanent and there is no cascade. Membership is
+ *   decided by the issuer's rotation behaviour, NOT by whether the provider is
+ *   currently OAuth-shaped: CodeBuddy CN rotates, so it gets a lane.
  *
  * Settle gap: when a sibling is already queued behind the current refresh, a
  * small gap (default 2000ms, tunable via CODEX_REFRESH_SPACING_MS, "0" opts
@@ -48,6 +50,10 @@
 // advisory lock keyed by rotation-group).
 
 // Providers mapped to the same string share one serialized lane.
+//
+// Membership rule: a provider belongs here when its issuer mints a SINGLE-USE
+// refresh token. Spending one that a sibling already spent is what trips
+// family revocation — the failure this whole module exists to prevent.
 const ROTATION_LOCK_GROUP = {
   codex: "openai-auth0",
   openai: "openai-auth0",
@@ -56,6 +62,12 @@ const ROTATION_LOCK_GROUP = {
   kiro: "kiro",
   "kimi-coding": "kimi-coding",
   qwen: "qwen",
+  // CodeBuddy CN hands out an `accessToken` + rotating `refreshToken` pair per
+  // refresh, then answers a second spend with 12153 `invalid_grant` and revokes
+  // the grant family. It was missing here, so `serializeRefresh` passed its
+  // refresh straight through with no lane — the last line of defence against
+  // concurrency was off for the one provider that most needs it.
+  "codebuddy-cn": "codebuddy-cn",
 };
 
 // Protective settle gap (ms) between two consecutive sibling refreshes when

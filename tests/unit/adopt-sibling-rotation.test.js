@@ -115,4 +115,48 @@ describe("entry B: refreshProviderCredentials never spends an already-rotated to
     expect(result.accessToken).toBe("access-new");
     expect(result.refreshToken).toBe("refresh-new");
   });
+
+  // The guard is worthless if the store is read BEFORE the lane: a queued
+  // caller would sample the pre-rotation row while the winner is mid-spend,
+  // conclude "nothing rotated", and then burn the token the winner already
+  // spent — the exact 12153 invalid_grant cascade. This pins the read to the
+  // inside of the lane: caller 2 must not even look at the store until caller
+  // 1's spend has committed.
+  it("reads the store inside the rotation lane, so a queued caller adopts the winner's rotation", async () => {
+    process.env.CODEX_REFRESH_SPACING_MS = "0";
+    // Two sibling callers of the SAME connection but with different credential
+    // identities, so withCredentialRefreshLock's per-key dedup cannot merge
+    // them and only the group lane can serialize them.
+    const store = { accessToken: "access-old", refreshToken: "refresh-old" };
+    const loadConnection = vi.fn(async () => ({
+      id: "conn-1",
+      provider: PROVIDER,
+      ...store,
+    }));
+    mocks.network.mockImplementation(async () => {
+      // The single-use token is spent here; the issuer rotates it.
+      store.accessToken = "access-new";
+      store.refreshToken = "refresh-new";
+      return { accessToken: "access-new", refreshToken: "refresh-new", expiresIn: 3600 };
+    });
+
+    const caller = (connectionId) =>
+      refreshProviderCredentials(
+        PROVIDER,
+        { refreshToken: "refresh-old", connectionId },
+        null,
+        null,
+        { loadConnection }
+      );
+
+    const [first, second] = await Promise.all([caller("caller-a"), caller("caller-b")]);
+
+    // Exactly one spend of the single-use token, and both callers end up on the
+    // rotated grant.
+    expect(mocks.network).toHaveBeenCalledTimes(1);
+    expect(first.accessToken).toBe("access-new");
+    expect(first.refreshToken).toBe("refresh-new");
+    expect(second.accessToken).toBe("access-new");
+    expect(second.refreshToken).toBe("refresh-new");
+  });
 });

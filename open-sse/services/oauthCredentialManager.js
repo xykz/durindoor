@@ -318,13 +318,6 @@ export async function refreshProviderCredentials(provider, credentials, log, pro
   const loadConnection = options.loadConnection;
 
   return withCredentialRefreshLock(provider, credentials, async () => {
-    const adopted = await adoptSiblingRotation(provider, credentials, loadConnection);
-    if (adopted) {
-      log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
-        provider
-      });
-      return adopted;
-    }
     // Serialize the network refresh across every connection in the same
     // rotation group (e.g. Codex + openai share one Auth0 client_id; all Claude
     // accounts share the anthropic-oauth family). Two sibling accounts must
@@ -332,14 +325,29 @@ export async function refreshProviderCredentials(provider, credentials, log, pro
     // family revocation bricks the losers. The per-token withCredentialRefreshLock
     // dedup above cannot see cross-account collisions; non-rotating providers
     // pass straight through serializeRefresh with no locking.
-    const refreshed = await serializeRefresh(provider, () =>
-    refreshTokenByProvider(
-      provider,
-      credentials,
-      log,
-      effectiveProxyOptions
-    )
-    );
-    return mergeRefreshedCredentials(provider, credentials, refreshed);
+    //
+    // The sibling-rotation read sits INSIDE the lane on purpose. This lane is
+    // the only mutex the request path, the background tick and the translator
+    // retry share — their in-flight dedup maps are separate per entry point, so
+    // a store read taken outside the lane can still see the pre-rotation row
+    // while a winner is mid-spend, conclude "nothing rotated", queue up, and
+    // then spend the token the winner just burned. Reading after acquiring the
+    // lane means every queued caller observes the winner's committed rotation.
+    return serializeRefresh(provider, async () => {
+      const adopted = await adoptSiblingRotation(provider, credentials, loadConnection);
+      if (adopted) {
+        log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
+          provider
+        });
+        return adopted;
+      }
+      const refreshed = await refreshTokenByProvider(
+        provider,
+        credentials,
+        log,
+        effectiveProxyOptions
+      );
+      return mergeRefreshedCredentials(provider, credentials, refreshed);
+    });
   }, effectiveProxyOptions);
 }

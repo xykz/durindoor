@@ -30,6 +30,17 @@ describe("refresh serializer", () => {
     expect(rotationGroupFor("unknown-provider")).toBeNull();
   });
 
+  // CodeBuddy CN rotates on every refresh and revokes the grant family on a
+  // second spend of a single-use refresh token (12153 invalid_grant). It was
+  // missing from ROTATION_LOCK_GROUP, so serializeRefresh passed its refresh
+  // straight through with no lane — no cross-account serialization for the one
+  // provider that most needs it.
+  it("gives codebuddy-cn its own rotation lane", () => {
+    expect(rotationGroupFor("codebuddy-cn")).toBe("codebuddy-cn");
+    expect(rotationGroupFor("codebuddy-cn")).not.toBe(rotationGroupFor("codex"));
+    expect(rotationGroupFor("codebuddy-cn")).not.toBe(rotationGroupFor("claude"));
+  });
+
   it("passes non-rotating providers straight through with no locking", async () => {
     let concurrent = 0;
     let maxConcurrent = 0;

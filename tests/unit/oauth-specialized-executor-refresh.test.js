@@ -7,7 +7,8 @@ const mocks = vi.hoisted(() => ({
   refreshCodebuddyToken: vi.fn(),
 }));
 
-vi.mock("../../open-sse/services/oauthCredentialManager.js", () => ({
+vi.mock("../../open-sse/services/oauthCredentialManager.js", async (importOriginal) => ({
+  ...(await importOriginal()),
   refreshProviderCredentials: mocks.refreshProviderCredentials,
   shouldRefreshCredentials: vi.fn(() => true),
 }));

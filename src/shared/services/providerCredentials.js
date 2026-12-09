@@ -327,20 +327,6 @@ proxyOptions = null,
   // quota subscriber. OAuth providers can rotate a refresh token even when the
   // caller disconnects; dropping that replacement would brick the connection.
   const operation = (async () => {
-    // Two requests can race off one stored row: a sibling may have rotated the
-    // grant between selection and this spend, and spending the token this call
-    // still holds would burn an already-dead value and revoke the family. The
-    // store is the arbiter, so it is re-read here, inside the operation and
-    // after the per-connection dedup, and a newer credential is adopted
-    // instead of spending. Reads fail open.
-    const adopted = await adoptSiblingRotation(connection, getProviderConnectionByIdImpl);
-    if (adopted) {
-      log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
-        provider: connection.provider,
-        connectionId: connection.id
-      });
-      return adopted;
-    }
     // Front 1 (OmniRoute 697946381d): serialize the network refresh across
     // every connection in the same rotation group (Codex + openai share one
     // Auth0 client_id) so two sibling accounts never POST to /oauth/token
@@ -348,9 +334,29 @@ proxyOptions = null,
     // (openai/codex#9648). The per-connection inflight dedup above cannot see
     // cross-connection collisions. Non-rotating providers pass through with no
     // locking.
-    const refreshResult = await serializeRefresh(connection.provider, () =>
-    executor.refreshCredentials(credentials, createRefreshLogger(log), proxyOptions)
-    );
+    //
+    // The sibling-rotation read sits INSIDE the lane. Two requests can race off
+    // one stored row, and the loser must not re-spend a token the winner
+    // burned. This lane is the only mutex shared with the background tick and
+    // the translator retry (each entry point owns a separate in-flight map), so
+    // a read taken outside it can observe the pre-rotation row while a winner
+    // is mid-spend and still decide to spend. Reading after acquiring the lane
+    // means every queued caller sees the winner's committed rotation.
+    let adoptedRotation = null;
+    const refreshResult = await serializeRefresh(connection.provider, async () => {
+      adoptedRotation = await adoptSiblingRotation(connection, getProviderConnectionByIdImpl);
+      if (adoptedRotation) {
+        log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
+          provider: connection.provider,
+          connectionId: connection.id
+        });
+        return null;
+      }
+      return executor.refreshCredentials(credentials, createRefreshLogger(log), proxyOptions);
+    });
+    // A sibling won the race and its rotation was adopted: nothing was spent, so
+    // there is no refresh result to validate or persist.
+    if (adoptedRotation) return adoptedRotation;
     if (isUnrecoverableRefreshError(refreshResult)) {
       return reconcileConcurrentRotation(
         connection,
