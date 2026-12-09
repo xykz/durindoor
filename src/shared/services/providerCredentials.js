@@ -1,5 +1,6 @@
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { getExecutor } from "open-sse/executors/index.js";
+import { adoptSiblingRotation as adoptSiblingRotationShared } from "open-sse/services/oauthCredentialManager.js";
 import { serializeRefresh } from "open-sse/services/refreshSerializer.js";
 import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import {
@@ -253,6 +254,27 @@ wait,
 }
 
 /**
+ * Take the credential a sibling request already rotated instead of spending
+ * the refresh token this call still holds.
+ *
+ * Delegates to the single shared guard in the OAuth credential manager so the
+ * request path (entry A) and the background/multimodal path (entry B) make the
+ * exact same adoption decision. Returns the stored connection row when a
+ * sibling won the race.
+ *
+ * @returns {Promise<{ connection: object, refreshed: boolean } | null>}
+ */
+async function adoptSiblingRotation(connection, getConnection) {
+  const stored = await adoptSiblingRotationShared(
+    connection.provider,
+    { refreshToken: connection.refreshToken, connectionId: connection.id },
+    getConnection
+  );
+  if (!stored || !stored.accessToken) return null;
+  return { connection: stored, refreshed: false };
+}
+
+/**
  * Refresh one provider connection without coupling shared workers to an API
  * route. Stored credentials change only when the provider returns an explicit
  * replacement value; existing secret bytes are otherwise preserved.
@@ -281,8 +303,6 @@ proxyOptions = null,
   const key = refreshKey(connection);
   const shared = credentialRefreshInflight.get(key);
   if (shared) return callerWait(shared, signal, shouldCommit, callerTimeoutMs);
-
-
   const executor = getExecutorImpl(connection.provider);
   const providerSpecificData = connection.providerSpecificData && isObject(connection.providerSpecificData) ?
   structuredClone(connection.providerSpecificData) :
@@ -307,6 +327,20 @@ proxyOptions = null,
   // quota subscriber. OAuth providers can rotate a refresh token even when the
   // caller disconnects; dropping that replacement would brick the connection.
   const operation = (async () => {
+    // Two requests can race off one stored row: a sibling may have rotated the
+    // grant between selection and this spend, and spending the token this call
+    // still holds would burn an already-dead value and revoke the family. The
+    // store is the arbiter, so it is re-read here, inside the operation and
+    // after the per-connection dedup, and a newer credential is adopted
+    // instead of spending. Reads fail open.
+    const adopted = await adoptSiblingRotation(connection, getProviderConnectionByIdImpl);
+    if (adopted) {
+      log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
+        provider: connection.provider,
+        connectionId: connection.id
+      });
+      return adopted;
+    }
     // Front 1 (OmniRoute 697946381d): serialize the network refresh across
     // every connection in the same rotation group (Codex + openai share one
     // Auth0 client_id) so two sibling accounts never POST to /oauth/token

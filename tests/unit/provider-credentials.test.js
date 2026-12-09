@@ -563,4 +563,94 @@ describe("provider credential refresh service", () => {
     expect(claudeExecutor.refreshCredentials).toHaveBeenCalledTimes(1);
     expect(codexExecutor.refreshCredentials).toHaveBeenCalledTimes(1);
   });
+
+  // Two requests can race off one stored row. One rotates the grant; the other
+  // still carries the old refresh token. Spending it again is what gets the
+  // whole grant family revoked, so the store decides before any spend.
+  describe("adopting a sibling rotation", () => {
+    it("takes a completed rotation instead of spending a refresh token a sibling already rotated", async () => {
+      const executor = {
+        needsRefresh: vi.fn(() => true),
+        refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "should-not-happen" }),
+      };
+      const deps = dependencies(executor);
+      const winner = connection({
+        accessToken: "access-winner",
+        refreshToken: "refresh-winner",
+        updatedAt: "2026-01-01T00:00:30.000Z",
+      });
+      deps.getProviderConnectionByIdImpl.mockResolvedValue(winner);
+
+      const result = await refreshAndUpdateCredentials(connection(), true, null, deps);
+
+      expect(result).toEqual({ connection: winner, refreshed: false });
+      expect(executor.refreshCredentials).not.toHaveBeenCalled();
+      expect(deps.updateProviderConnectionImpl).not.toHaveBeenCalled();
+    });
+
+    // Clock skew or a clock-driven write can leave a row whose `updatedAt`
+    // moved backwards; the refresh token, not the timestamp, is the predicate.
+    it("adopts on the refresh token even when the row timestamp looks older", async () => {
+      const executor = {
+        needsRefresh: vi.fn(() => true),
+        refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "should-not-happen" }),
+      };
+      const deps = dependencies(executor);
+      const winner = connection({
+        accessToken: "access-winner",
+        refreshToken: "refresh-winner",
+        updatedAt: "2025-12-31T23:00:00.000Z",
+      });
+      deps.getProviderConnectionByIdImpl.mockResolvedValue(winner);
+
+      await expect(refreshAndUpdateCredentials(connection(), true, null, deps)).resolves.toEqual({
+        connection: winner,
+        refreshed: false,
+      });
+      expect(executor.refreshCredentials).not.toHaveBeenCalled();
+    });
+
+    it("ignores a stored row that belongs to another provider", async () => {
+      const executor = {
+        needsRefresh: vi.fn(() => true),
+        refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "access-new", expiresIn: 60 }),
+      };
+      const deps = dependencies(executor);
+      deps.getProviderConnectionByIdImpl.mockResolvedValue(
+        connection({ provider: "claude", refreshToken: "refresh-other" })
+      );
+
+      await expect(refreshAndUpdateCredentials(connection(), true, null, deps)).resolves.toMatchObject({
+        refreshed: true,
+      });
+      expect(executor.refreshCredentials).toHaveBeenCalledTimes(1);
+    });
+
+    it("refreshes normally while the store still holds the token this call carries", async () => {
+      const executor = {
+        needsRefresh: vi.fn(() => true),
+        refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "access-new", expiresIn: 60 }),
+      };
+      const deps = dependencies(executor);
+
+      await expect(refreshAndUpdateCredentials(connection(), true, null, deps)).resolves.toMatchObject({
+        refreshed: true,
+      });
+      expect(executor.refreshCredentials).toHaveBeenCalledTimes(1);
+    });
+
+    it("refreshes anyway when the store cannot be read", async () => {
+      const executor = {
+        needsRefresh: vi.fn(() => true),
+        refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "access-new", expiresIn: 60 }),
+      };
+      const deps = dependencies(executor);
+      deps.getProviderConnectionByIdImpl.mockRejectedValue(new Error("db unavailable"));
+
+      await expect(refreshAndUpdateCredentials(connection(), true, null, deps)).resolves.toMatchObject({
+        refreshed: true,
+      });
+      expect(executor.refreshCredentials).toHaveBeenCalledTimes(1);
+    });
+  });
 });

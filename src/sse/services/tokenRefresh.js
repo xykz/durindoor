@@ -1,6 +1,6 @@
 // Re-export from open-sse with local logger
 import * as log from "../utils/logger.js";
-import { updateProviderConnection } from "../../lib/localDb.js";
+import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
 import {
   getProjectIdForConnection,
   removeConnection } from
@@ -241,7 +241,9 @@ export async function checkAndRefreshToken(provider, credentials, proxyOptions =
       lastRefreshAt: creds.lastRefreshAt || null
     });
 
-    const newCreds = await _refreshProviderCredentials(provider, creds, log, effectiveProxyOptions);
+    const newCreds = await _refreshProviderCredentials(provider, creds, log, effectiveProxyOptions, {
+      loadConnection: getProviderConnectionById
+    });
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
       const mergedCreds = {
         ...newCreds,

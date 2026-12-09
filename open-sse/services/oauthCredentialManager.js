@@ -10,7 +10,7 @@ import { MEMORY_CONFIG } from "../config/runtimeConfig.js";
 import { digestMemoryKey } from "../utils/memoryKey.js";
 
 // Single source: codex.oauth.maxRefreshAgeMs (8 days) — proactive refresh window
-import { isNumber, isObject } from "../../src/shared/utils/typeChecks.js";
+import { isFunction, isNumber, isObject, isString } from "../../src/shared/utils/typeChecks.js";
 export const CODEX_MAX_REFRESH_AGE_MS = PROVIDER_OAUTH["codex"]?.maxRefreshAgeMs;
 
 const refreshLocks = new Map();
@@ -277,15 +277,54 @@ export function __clearCredentialRefreshLocksForTesting() {
 }
 
 /**
+ * Take the credential a sibling already rotated instead of spending the refresh
+ * token this call still holds.
+ *
+ * Two requests can race off one stored row: one rotates the grant, the other
+ * then spends a token the issuer has already burned, and the whole family is
+ * revoked. The store is the arbiter — if it now holds a different refresh token
+ * than the one this call carries, a sibling renewal won and we adopt it.
+ *
+ * The store writes a connection as one atomic upsert, so a differing refresh
+ * token is a committed rotation, never a half-written row. Spending again is
+ * the only thing that revokes the family, so adopting is strictly safer.
+ *
+ * @returns {Promise<object|null>} The stored credentials when another call won
+ *   the race, or null when this call should spend its own refresh token.
+ */
+export async function adoptSiblingRotation(provider, credentials, loadConnection) {
+  if (!isString(credentials?.refreshToken) || !credentials.connectionId) return null;
+  if (!isFunction(loadConnection)) return null;
+  let stored;
+  try {
+    stored = await loadConnection(credentials.connectionId);
+  } catch {
+    // Fail open: a store hiccup must never block a legitimate refresh.
+    return null;
+  }
+  if (!stored || stored.provider !== provider) return null;
+  if (stored.refreshToken === credentials.refreshToken) return null;
+  return stored;
+}
+
+/**
  * Refresh and merge provider credentials without changing the request's egress
  * route. The optional trailing proxy context is used by reactive 401/403 paths;
  * proactive paths reconstruct it from the selected connection credentials.
  */
-export async function refreshProviderCredentials(provider, credentials, log, proxyOptions = null) {
+export async function refreshProviderCredentials(provider, credentials, log, proxyOptions = null, options = {}) {
   if (!credentials) return null;
   const effectiveProxyOptions = resolveCredentialProxyOptions(credentials, proxyOptions);
+  const loadConnection = options.loadConnection;
 
   return withCredentialRefreshLock(provider, credentials, async () => {
+    const adopted = await adoptSiblingRotation(provider, credentials, loadConnection);
+    if (adopted) {
+      log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
+        provider
+      });
+      return adopted;
+    }
     // Serialize the network refresh across every connection in the same
     // rotation group (e.g. Codex + openai share one Auth0 client_id; all Claude
     // accounts share the anthropic-oauth family). Two sibling accounts must

@@ -16,6 +16,7 @@
 - Profile can restrict `/v1/models` discovery to deduplicated configured combo names while preserving web combo kinds. The authenticated setting defaults off. Ports decolua/9router#3429. Closes #598.
 
 ## Fixed
+- OAuth refreshes now re-read the stored credential just before spending a refresh token and adopt a rotation a sibling request already saved, instead of spending a token the issuer has already burned. Two requests racing off one stored row was the remaining way to trip refresh-token family revocation, which surfaces as the account being signed out for no reason. The read is fail-open, so an unreadable store never blocks a legitimate refresh.
 - Headroom now records a diagnostic when an OpenAI Responses request cannot translate to compression `messages[]`, while preserving fail-open behavior (ports decolua/9router#3535). Refs #602.
 - Headroom dashboard proxy now rewrites allow-listed asset, form, fetch, and redirect URLs, preserves external URLs, recalculates rewritten HTML lengths, forwards the original public host/protocol, and aborts stalled upstream requests through its bounded 502 response. Ports decolua/9router#3494. Refs #602.
 - Headroom compression now uses one fail-open proxy call and rejects CCR markers, explicit error-tool results, unsafe message identity changes, no-gain or conflicting metrics, and candidates without meaningful byte shrink. Managed proxy shutdown now awaits TERM→KILL completion and preserves newer PID ownership. Ports decolua/9router#3493. Closes #602.
