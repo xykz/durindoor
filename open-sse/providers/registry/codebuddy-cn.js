@@ -69,26 +69,6 @@ export default {
     userAgent: "CLI/2.63.2 CodeBuddy/2.63.2",
     platform: "CLI",
     pollInterval: 5000,
-    // Anti-sign-out renewal. The access token lives ~28 days, the refresh token
-    // only ~30, so an account left idle loses the grant before the ~5-minute
-    // expiry lead ever fires. WorkBuddy's own client renews each time it starts,
-    // and every renewal mints a new refresh token with a fresh 30-day window.
-    // Mirror that "renew on use, once a day": maxRefreshAgeMs makes
-    // shouldRefreshCredentials() refresh once lastRefreshAt is a day old, and
-    // trackRefreshAt keeps lastRefreshAt fresh (a legacy row with none counts as
-    // stale, so its first use renews it and back-fills the stamp). No
-    // refreshLeadMs on purpose: that feeds the 5-minute background scheduler,
-    // not this age-based check.
-    maxRefreshAgeMs: 24 * 60 * 60 * 1000,
-    trackRefreshAt: true,
-    // A failed renewal that did NOT prove the grant dead (5xx, timeout, network;
-    // a plain 401/403 counts as unproven too — see tokenRefresh/providers.js)
-    // must not be retried on the next tick, and must not pin the account either.
-    // Hold it for an exponentially growing window (1 min, doubling, cap 30 min)
-    // and leave the row untouched. Without this the two available outcomes were
-    // "pin reauth_required on a blip" and "treat it as a no-op", i.e. spend the
-    // same single-use refresh token again on the next tick.
-    refreshFailureBackoff: true,
   },
   features: {
     usage: true,

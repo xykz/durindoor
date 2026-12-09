@@ -196,59 +196,11 @@ export function getRefreshConnections(connections, force, tick, claudeEvery) {
   );
 }
 
-/**
- * Pacing for the quota fan-out. Each `/api/usage/[id]` request can rotate the
- * connection's OAuth grant, and rotation-group providers mint a single-use
- * refresh token per rotation — a `Promise.all` over the whole pool spent every
- * sibling token in the same millisecond. CodeBuddy CN renews once a day
- * (`oauth.maxRefreshAgeMs`), so an aligned poll turned into a six-account
- * refresh burst inside 120 ms in production.
- */
-export const QUOTA_FETCH_CONCURRENCY = 3;
-export const QUOTA_FETCH_STAGGER_MS = 250;
-
-/**
- * Dispatches the selected Refresh All connections with its force intent intact.
- *
- * Runs at most `concurrency` fetches at a time and staggers their start times by
- * `staggerMs`, so sibling connections never present their refresh tokens to the
- * same upstream in the same tick while the UI still refreshes as one batch.
- *
- * @param {object[]} connections
- * @param {boolean} force
- * @param {(id: string, provider: string, options: {force: boolean}) => Promise<unknown>} fetchQuota
- * @param {{concurrency?: number, staggerMs?: number, delayFn?: (ms: number) => Promise<void>}} [options]
- * @returns {Promise<unknown[]>} one settled result per connection, in input order
- */
-export async function refreshProviderQuotas(connections, force, fetchQuota, options = {}) {
-  const list = Array.isArray(connections) ? connections : [];
-  const concurrency = Math.max(1, Number(options.concurrency) || QUOTA_FETCH_CONCURRENCY);
-  const staggerMs = Math.max(0, Number(options.staggerMs ?? QUOTA_FETCH_STAGGER_MS));
-  const delayFn = options.delayFn || (typeof setTimeout === "function" ?
-  (ms) => new Promise((resolve) => setTimeout(resolve, ms)) :
-  async () => {});
-
-  const results = new Array(list.length);
-  let nextIndex = 0;
-  let launched = 0;
-
-  const worker = async () => {
-    while (nextIndex < list.length) {
-      const index = nextIndex++;
-      // Stagger only when another fetch is already in flight in this batch.
-      if (launched > 0 && staggerMs > 0) await delayFn(staggerMs);
-      launched += 1;
-      const connection = list[index];
-      try {
-        results[index] = await fetchQuota(connection.id, connection.provider, { force });
-      } catch (error) {
-        results[index] = { error };
-      }
-    }
-  };
-
-  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, worker));
-  return results;
+/** Dispatches the selected Refresh All connections with its force intent intact. */
+export function refreshProviderQuotas(connections, force, fetchQuota) {
+  return Promise.all(
+    connections.map((connection) => fetchQuota(connection.id, connection.provider, { force }))
+  );
 }
 
 export function buildLoadingState(connections) {

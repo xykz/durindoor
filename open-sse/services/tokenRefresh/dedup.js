@@ -153,27 +153,6 @@ export async function dedupRefresh(provider, oldToken, fn, log, proxyOptions = n
   return promise;
 }
 
-/**
- * Drop every cached result for a spent refresh token.
- *
- * The reuse window exists so callers that read the old token *before* it was
- * spent still get the answer; it must not outlive the success. When the new
- * token then fails to be saved, the store keeps handing out the spent token,
- * and a re-read inside the window would answer with the result of the spend it
- * just made instead of reading the store — the save failure would be hidden
- * until the window closed.
- *
- * @param {string} provider Provider identifier.
- * @param {string} oldToken The refresh token that was just spent.
- * @param {object|null} proxyOptions Effective egress contract.
- * @returns {number} Number of entries dropped.
- */
-export function invalidateRefreshDedup(provider, oldToken, proxyOptions = null) {
-  if (!oldToken) return 0;
-  const key = refreshCacheKey(provider, oldToken, proxyOptions);
-  return deleteEntry(key) ? 1 : 0;
-}
-
 export function __getRefreshDedupCacheSnapshotForTesting() {
   return {
     keys: [...refreshDedupCache.keys()],

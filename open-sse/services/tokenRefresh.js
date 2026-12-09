@@ -18,7 +18,6 @@ import {
 "./tokenRefresh/providers.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { sanitizeErrorMessage } from "../utils/error.js";
-import { invalidateRefreshDedup } from "./tokenRefresh/dedup.js";
 
 // Re-export all provider refresh functions (preserves public API for all consumers)
 import { isObject, isString } from "../../src/shared/utils/typeChecks.js";
@@ -34,8 +33,7 @@ export {
   refreshCopilotToken,
   refreshCodebuddyToken,
   refreshGitLabDuoToken,
-  classifyOAuthRefreshError,
-  invalidateRefreshDedup };
+  classifyOAuthRefreshError };
 
 
 export const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;

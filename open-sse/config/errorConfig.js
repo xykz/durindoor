@@ -144,15 +144,3 @@ export const COOLDOWN_MS = {
   transient: TRANSIENT_COOLDOWN_MS,
   requestNotAllowed: COOLDOWN.short
 };
-
-/**
- * Cooldown applied when an OAuth grant is proven dead (`reauth_required`).
- *
- * The generic 401 rule benches an account for `COOLDOWN.long` (2 minutes), so a
- * dead connection rejoins selection every 2 minutes and gets re-picked — every
- * pick burns a refresh attempt against an upstream that has already answered
- * `invalid_grant` / `12153`. A dead grant only comes back via a fresh OAuth
- * login, so the bench must outlive an operator's reaction time without being
- * permanent. `clearAccountError` lifts it as soon as the reconnect succeeds.
- */
-export const REAUTH_REQUIRED_COOLDOWN_MS = 30 * 60 * 1000;

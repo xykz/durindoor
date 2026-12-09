@@ -652,17 +652,9 @@ export async function refreshCopilotToken(githubAccessToken, log, proxyOptions =
 // refresh token carried in the X-Refresh-Token header (not a form body), plus
 // X-Auth-Refresh-Source: plugin and X-Domain: <endpoint host>. This mirrors
 // `refreshSession` in the official @tencent-ai/codebuddy-code CLI: no
-// Authorization header, an empty `{}` body, only `data.data` presence checked.
+// Authorization header, an empty `{}` body, only `data.data` presence checked,
+// and 401/403 treated as a dead grant (re-auth) rather than a transient blip.
 // Success envelope: { code: 0, data: <token> }.
-//
-// Where this deliberately departs from the official client: it treats a bare
-// 401/403 as a dead grant, which is right for a CLI that then tells the user to
-// log in again, and wrong for a gateway holding two dozen accounts. A bare 401
-// here pins the row to reauth_required, and an account pinned that way is never
-// retried. Only a body-level proof classifies as dead (invalid_grant / expired /
-// reused / invalidated, or 200 + code 0 + no token); every other answer returns
-// `transient_refresh_failure` and holds the account for a bounded backoff
-// without touching the row. See open-sse/services/refreshFailureBuffer.js.
 const CODEBUDDY_FALLBACK_DOMAIN = "copilot.tencent.com";
 
 // The official client derives X-Domain from the configured endpoint authority
@@ -698,35 +690,6 @@ function codebuddyExpiresAt(value) {
   return null;
 }
 
-/**
- * Whether a CodeBuddy answer names the refresh token itself as the thing it
- * refused, as opposed to answering without a token for some other reason.
- *
- * The vendor refuses with HTTP 200, `code: 12153` and
- * `refresh token failed:400 Bad Request: invalid_grant: ...`. Reading that as
- * a bare "200 without a token" is what let a plain refusal get the same
- * treatment as a gateway answering an empty envelope.
- */
-function codebuddyRefreshRejected(payload) {
-  const code = String(payload?.code ?? "");
-  if (code === "12153") return true;
-  const words = [payload?.msg, payload?.message, payload?.error, payload?.error_description].
-  filter((value) => isString(value)).
-  join(" ").
-  toLowerCase();
-  return words.includes("invalid_grant") || words.includes("refresh token failed");
-}
-
-/** CodeBuddy's token lifetime in ms, from whatever the answer carried, else null. */
-function codebuddyTokenLifeMs(token) {
-  const expiresIn = codebuddyExpiresIn(token?.expiresIn);
-  if (expiresIn !== null) return expiresIn * 1000;
-  const expiresAt = codebuddyExpiresAt(token?.expiresAt);
-  if (!expiresAt) return null;
-  const stamp = isString(expiresAt) ? new Date(expiresAt).getTime() : expiresAt;
-  return Number.isFinite(stamp) && stamp > Date.now() ? stamp - Date.now() : null;
-}
-
 export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("codebuddy-cn", refreshToken, async () => {
@@ -750,43 +713,12 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
       if (!response.ok) {
         const errorText = await response.text();
         const failure = classifyOAuthRefreshError(errorText, response.status);
-        // `failure.permanent` is the ONLY proof a refresh token is dead: the
-        // body says invalid_grant / refresh_token_expired / _reused / _invalidated.
-        //
-        // A bare 401/403 is not proof, even though the official CLI treats it as
-        // one — a CLI is a single session on the user's own machine and could
-        // ask them to log in again; a gateway holds two dozen accounts, and a
-        // connection pinned to reauth_required is never retried. A 401 there can
-        // be a gateway still holding the request, a revoked *access* token, or a
-        // per-request rejection. Those go to `transient_refresh_failure`, which
-        // holds the account for a bounded backoff and leaves the row untouched
-        // (open-sse/services/refreshFailureBuffer.js).
-        // The vendor puts its own refusal in the body (code 12153 /
-        // invalid_grant), so a body that says nothing of the kind is NOT the
-        // refresh token's verdict — see `refreshRefused` in
-        // magpie-plugins workbuddy (index.mjs:3391). A body that says it, or a
-        // non-401 status, keeps the old classification.
-        // The 12153 refusal (expired / revoked / already spent) arrives as HTTP
-        // 200 in the official envelope, so a non-200 only proves the grant dead
-        // when its body names the refresh token. The front door also answers a
-        // bare 401 to a perfectly good sign-in on some paths, and
-        // `WWW-Authenticate: invalid_token` there names the ACCESS token, not
-        // this one (`invalidToken` / `refreshRefused`, magpie-plugins
-        // workbuddy, index.mjs:3391).
-        if (failure.permanent) {
-          const named = codebuddyRefreshRejected({ msg: errorText });
-          if (named) {
-            log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token rejected. Re-auth required.", {
-              status: response.status,
-              code: safeRefreshError(failure.code)
-            });
-            return { error: "unrecoverable_refresh_error", code: failure.code };
-          }
-          log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh refused without naming the refresh token; holding the account", {
+        if (failure.permanent || response.status === 401 || response.status === 403) {
+          log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token rejected. Re-auth required.", {
             status: response.status,
-            code: safeRefreshError(failure.code),
-            accessTokenRefused: /invalid_token/i.test(response.headers?.get?.("www-authenticate") ?? "")
+            code: safeRefreshError(failure.code)
           });
+          return { error: "unrecoverable_refresh_error", code: failure.code };
         }
 
         log?.error?.("TOKEN_REFRESH", "Failed to refresh CodeBuddy token", {
@@ -794,7 +726,7 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
           error: safeRefreshError(errorText),
           code: safeRefreshError(failure.code)
         });
-        return { error: "transient_refresh_failure", code: failure.code, status: response.status };
+        return null;
       }
 
       const payload = await response.json();
@@ -805,24 +737,11 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
       const token = envelope !== null && isObject(envelope) && !Array.isArray(envelope) ? envelope : payload;
       const accessToken = isString(token?.accessToken) ? token.accessToken.trim() : "";
       if (!accessToken) {
-        // An answer without a token is proof only when it SAYS the refresh
-        // token is gone (code 12153 / "refresh token failed" / invalid_grant).
-        // A gateway or a proxy in front of the vendor can also answer 200 with
-        // an empty envelope ({} / {code: 0}), and condemning the grant on that
-        // costs the account its reauth bench for 30 minutes plus operator
-        // attention, for a refusal that named nothing at all.
-        if (!codebuddyRefreshRejected(payload)) {
-          log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no access token; holding the account", {
-            code: payload?.code,
-            msg: safeRefreshError(payload?.msg)
-          });
-          return { error: "transient_refresh_failure", code: payload?.code ?? "", status: 200 };
-        }
-        log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token refused by the provider. Re-auth required.", {
+        log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no access token", {
           code: payload?.code,
           msg: safeRefreshError(payload?.msg)
         });
-        return { error: "unrecoverable_refresh_error", code: payload?.code ?? "" };
+        return null;
       }
 
       const replacementRefreshToken = isString(token?.refreshToken) ? token.refreshToken.trim() : "";
@@ -830,25 +749,10 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
         accessToken,
         refreshToken: replacementRefreshToken || refreshToken
       };
-      // Stamp the refresh time so age-based renewal (oauth.maxRefreshAgeMs) can
-      // tell when this grant was last rotated. The main chat path
-      // (refreshAndUpdateCredentials) persists only the fields the result
-      // carries and never recomputes lastRefreshAt, so without this every
-      // request would re-refresh a still-valid ~28-day token.
-      result.lastRefreshAt = new Date().toISOString();
       const expiresIn = codebuddyExpiresIn(token?.expiresIn);
       const expiresAt = expiresIn === null ? codebuddyExpiresAt(token?.expiresAt) : null;
       if (expiresIn !== null) result.expiresIn = expiresIn;
       else if (expiresAt !== null) result.expiresAt = expiresAt;
-      // `tokenLifeMs` and `refreshExpiresIn` are what the daily renewal policy
-      // needs to answer "is this token long enough that renewing it now buys
-      // another day?" (magpie's `lifeOf(a) >= 2 * AHEAD_MS`). They are dropped
-      // by the commit path when the provider does not declare them, so they
-      // never reach the stored row.
-      const tokenLifeMs = codebuddyTokenLifeMs(token);
-      if (tokenLifeMs !== null) result.tokenLifeMs = tokenLifeMs;
-      const refreshExpiresIn = codebuddyExpiresIn(token?.refreshExpiresIn);
-      if (refreshExpiresIn !== null) result.refreshExpiresIn = refreshExpiresIn;
 
       log?.info?.("TOKEN_REFRESH", "Successfully refreshed CodeBuddy token", {
         hasNewAccessToken: true,
