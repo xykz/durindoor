@@ -698,6 +698,35 @@ function codebuddyExpiresAt(value) {
   return null;
 }
 
+/**
+ * Whether a CodeBuddy answer names the refresh token itself as the thing it
+ * refused, as opposed to answering without a token for some other reason.
+ *
+ * The vendor refuses with HTTP 200, `code: 12153` and
+ * `refresh token failed:400 Bad Request: invalid_grant: ...`. Reading that as
+ * a bare "200 without a token" is what let a plain refusal get the same
+ * treatment as a gateway answering an empty envelope.
+ */
+function codebuddyRefreshRejected(payload) {
+  const code = String(payload?.code ?? "");
+  if (code === "12153") return true;
+  const words = [payload?.msg, payload?.message, payload?.error, payload?.error_description].
+  filter((value) => isString(value)).
+  join(" ").
+  toLowerCase();
+  return words.includes("invalid_grant") || words.includes("refresh token failed");
+}
+
+/** CodeBuddy's token lifetime in ms, from whatever the answer carried, else null. */
+function codebuddyTokenLifeMs(token) {
+  const expiresIn = codebuddyExpiresIn(token?.expiresIn);
+  if (expiresIn !== null) return expiresIn * 1000;
+  const expiresAt = codebuddyExpiresAt(token?.expiresAt);
+  if (!expiresAt) return null;
+  const stamp = isString(expiresAt) ? new Date(expiresAt).getTime() : expiresAt;
+  return Number.isFinite(stamp) && stamp > Date.now() ? stamp - Date.now() : null;
+}
+
 export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("codebuddy-cn", refreshToken, async () => {
@@ -732,12 +761,32 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
         // per-request rejection. Those go to `transient_refresh_failure`, which
         // holds the account for a bounded backoff and leaves the row untouched
         // (open-sse/services/refreshFailureBuffer.js).
+        // The vendor puts its own refusal in the body (code 12153 /
+        // invalid_grant), so a body that says nothing of the kind is NOT the
+        // refresh token's verdict — see `refreshRefused` in
+        // magpie-plugins workbuddy (index.mjs:3391). A body that says it, or a
+        // non-401 status, keeps the old classification.
+        // The 12153 refusal (expired / revoked / already spent) arrives as HTTP
+        // 200 in the official envelope, so a non-200 only proves the grant dead
+        // when its body names the refresh token. The front door also answers a
+        // bare 401 to a perfectly good sign-in on some paths, and
+        // `WWW-Authenticate: invalid_token` there names the ACCESS token, not
+        // this one (`invalidToken` / `refreshRefused`, magpie-plugins
+        // workbuddy, index.mjs:3391).
         if (failure.permanent) {
-          log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token rejected. Re-auth required.", {
+          const named = codebuddyRefreshRejected({ msg: errorText });
+          if (named) {
+            log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token rejected. Re-auth required.", {
+              status: response.status,
+              code: safeRefreshError(failure.code)
+            });
+            return { error: "unrecoverable_refresh_error", code: failure.code };
+          }
+          log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh refused without naming the refresh token; holding the account", {
             status: response.status,
-            code: safeRefreshError(failure.code)
+            code: safeRefreshError(failure.code),
+            accessTokenRefused: /invalid_token/i.test(response.headers?.get?.("www-authenticate") ?? "")
           });
-          return { error: "unrecoverable_refresh_error", code: failure.code };
         }
 
         log?.error?.("TOKEN_REFRESH", "Failed to refresh CodeBuddy token", {
@@ -756,12 +805,20 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
       const token = envelope !== null && isObject(envelope) && !Array.isArray(envelope) ? envelope : payload;
       const accessToken = isString(token?.accessToken) ? token.accessToken.trim() : "";
       if (!accessToken) {
-        // 200 + code 0 + no token is CodeBuddy's "I don't know this refresh
-        // token" answer: the grant is dead, not the network. A non-zero code or
-        // an explanatory msg means the upstream said why, and that reason was
-        // already handled above only for HTTP failures — here it is still an
-        // answer about the token, so keep it as proof too.
-        log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no access token", {
+        // An answer without a token is proof only when it SAYS the refresh
+        // token is gone (code 12153 / "refresh token failed" / invalid_grant).
+        // A gateway or a proxy in front of the vendor can also answer 200 with
+        // an empty envelope ({} / {code: 0}), and condemning the grant on that
+        // costs the account its reauth bench for 30 minutes plus operator
+        // attention, for a refusal that named nothing at all.
+        if (!codebuddyRefreshRejected(payload)) {
+          log?.error?.("TOKEN_REFRESH", "CodeBuddy token refresh returned no access token; holding the account", {
+            code: payload?.code,
+            msg: safeRefreshError(payload?.msg)
+          });
+          return { error: "transient_refresh_failure", code: payload?.code ?? "", status: 200 };
+        }
+        log?.error?.("TOKEN_REFRESH", "CodeBuddy refresh token refused by the provider. Re-auth required.", {
           code: payload?.code,
           msg: safeRefreshError(payload?.msg)
         });
@@ -783,6 +840,15 @@ export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = nu
       const expiresAt = expiresIn === null ? codebuddyExpiresAt(token?.expiresAt) : null;
       if (expiresIn !== null) result.expiresIn = expiresIn;
       else if (expiresAt !== null) result.expiresAt = expiresAt;
+      // `tokenLifeMs` and `refreshExpiresIn` are what the daily renewal policy
+      // needs to answer "is this token long enough that renewing it now buys
+      // another day?" (magpie's `lifeOf(a) >= 2 * AHEAD_MS`). They are dropped
+      // by the commit path when the provider does not declare them, so they
+      // never reach the stored row.
+      const tokenLifeMs = codebuddyTokenLifeMs(token);
+      if (tokenLifeMs !== null) result.tokenLifeMs = tokenLifeMs;
+      const refreshExpiresIn = codebuddyExpiresIn(token?.refreshExpiresIn);
+      if (refreshExpiresIn !== null) result.refreshExpiresIn = refreshExpiresIn;
 
       log?.info?.("TOKEN_REFRESH", "Successfully refreshed CodeBuddy token", {
         hasNewAccessToken: true,

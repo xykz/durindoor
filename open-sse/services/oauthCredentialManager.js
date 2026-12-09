@@ -88,6 +88,25 @@ export function getCredentialTokenLifeMs(credentials) {
   return iat > 0 && exp > iat ? (exp - iat) * 1000 : 0;
 }
 
+/**
+ * The lifetime the issuer stated when it minted the token, in ms.
+ *
+ * The JWT claims say how long the token was minted to live; the refresh answer
+ * also states it (`expiresIn`), and a shorter one there means a short-lived
+ * token even when the claims cannot be read. `refreshCodebuddyToken` reports
+ * both, and the main refresh path drops what the provider does not declare, so
+ * this only ever consults a value that came from the issuer.
+ *
+ * @param {object|null} credentials
+ * @returns {number} 0 when nothing states a lifetime.
+ */
+export function getCredentialStatedLifeMs(credentials) {
+  const fromClaims = getCredentialTokenLifeMs(credentials);
+  if (fromClaims > 0) return fromClaims;
+  const stated = Number(credentials?.tokenLifeMs);
+  return Number.isFinite(stated) && stated > 0 ? stated : 0;
+}
+
 function readAccessTokenClaims(credentials) {
   const token = credentials?.accessToken;
   if (!isString(token) || token.length === 0) return null;
@@ -127,7 +146,7 @@ function readAccessTokenClaims(credentials) {
  */
 export function ageRenewalApplies(credentials, maxAgeMs) {
   if (!maxAgeMs || maxAgeMs <= 0) return false;
-  const lifeMs = getCredentialTokenLifeMs(credentials);
+  const lifeMs = getCredentialStatedLifeMs(credentials);
   return lifeMs === 0 || lifeMs >= 2 * maxAgeMs;
 }
 
@@ -140,6 +159,24 @@ export function ageRenewalApplies(credentials, maxAgeMs) {
  */
 export function providerBacksOffRefreshFailures(provider) {
   return PROVIDER_OAUTH[provider]?.refreshFailureBackoff === true;
+}
+
+/**
+ * Whether the daily renewal is the only thing keeping a grant alive — the
+ * sign-out-timer shape (CodeBuddy CN: 28-day access token, 30-day refresh
+ * token, renewed on use).
+ *
+ * For these, a renewal that fails and keeps the old token silently is the whole
+ * failure mode: the grant is renewed on a timer nobody reads a log for, so the
+ * account is first noticed when the vendor ends it. The failure has to be said
+ * out loud, and only once per backoff window rather than on every tick
+ * (magpie-plugins workbuddy 0.2.64, `keptSaid`).
+ *
+ * @param {string} provider
+ * @returns {boolean}
+ */
+export function providerKeepsSignInOnDailyRenewal(provider) {
+  return PROVIDER_OAUTH[provider]?.trackRefreshAt === true;
 }
 
 export function shouldRefreshCredentials(provider, credentials, nowMs = Date.now()) {

@@ -1,7 +1,7 @@
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { getExecutor } from "open-sse/executors/index.js";
 import { serializeRefresh } from "open-sse/services/refreshSerializer.js";
-import { isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
+import { invalidateRefreshDedup, isUnrecoverableRefreshError } from "open-sse/services/tokenRefresh.js";
 import { providerBacksOffRefreshFailures } from "open-sse/services/oauthCredentialManager.js";
 import { noteRefreshFailure, clearRefreshFailure } from "open-sse/services/refreshFailureBuffer.js";
 import {
@@ -467,6 +467,19 @@ proxyOptions = null,
     // it changed anything worth persisting: the grant is alive, so any backoff
     // the issuer's earlier blip earned is over.
     if (providerBacksOffRefreshFailures(connection.provider)) clearRefreshFailure(connection.id);
+    // The spend succeeded, so the caller's old refresh token must stop answering
+    // from the reuse window before anything else reads the store. If the new
+    // token could not be saved, the store still hands out the token this very
+    // call spent; without this, a re-read inside the window is answered with the
+    // result of that spend and the lost renewal looks like a fresh one
+    // (magpie-plugins workbuddy 0.2.63, `unsavedSignIns`).
+    if (structured.applied === false) {
+      invalidateRefreshDedup(connection.provider, connection.refreshToken, proxyOptions);
+      await noteUnprovenRefreshFailure(
+        connection,
+        "renewed token could not be saved; the spent refresh token is still stored",
+        log);
+    }
     const fallback = {
       ...connection,
       ...updateData,

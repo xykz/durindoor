@@ -209,10 +209,35 @@ describe("refreshCodebuddyToken (CN)", () => {
 
     expect(isUnrecoverableRefreshError(result)).toBe(false);
     expect(result).toMatchObject({ error: "transient_refresh_failure", status: 401 });
+    // A 401 whose body says nothing about the refresh token is not its verdict:
+    // the vendor states a refusal as HTTP 200 + code 12153, so this is the
+    // front door, not the grant (see refreshRefused in magpie-plugins workbuddy).
     expect(log.error).toHaveBeenCalledWith(
       "TOKEN_REFRESH",
-      "Failed to refresh CodeBuddy token",
+      "CodeBuddy refresh refused without naming the refresh token; holding the account",
       expect.objectContaining({ status: 401 })
+    );
+  });
+
+  it("notes when that 401 named the access token rather than the refresh token", async () => {
+    proxyAwareFetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "invalid_token" }), {
+        status: 401,
+        headers: {
+          "Content-Type": "application/json",
+          "WWW-Authenticate": 'Bearer realm="copilot", error="invalid_token"',
+        },
+      })
+    );
+    const log = createLog();
+
+    const result = await refreshCodebuddyToken("cbcn-401-invalid-token-case", log);
+
+    expect(isUnrecoverableRefreshError(result)).toBe(false);
+    expect(log.error).toHaveBeenCalledWith(
+      "TOKEN_REFRESH",
+      "CodeBuddy refresh refused without naming the refresh token; holding the account",
+      expect.objectContaining({ accessTokenRefused: true })
     );
   });
 
@@ -235,14 +260,36 @@ describe("refreshCodebuddyToken (CN)", () => {
     expect(result).toMatchObject({ error: "transient_refresh_failure" });
   });
 
-  // ...and here ("Token refresh response is missing data.data"), which the
-  // official client treats as an expired sign-in.
-  it("pins an empty 200 envelope as a dead grant", async () => {
+  // ...and here ("Token refresh response is missing data.data"). An empty body
+  // is not the vendor declining the refresh token though: that refusal always
+  // carries code 12153 and a "refresh token failed" message. A gateway or proxy
+  // in front of the vendor can also answer 200 with nothing in it, and pinning
+  // on that benches a healthy account for the reauth cooldown.
+  it("holds an empty 200 envelope as transient instead of pinning", async () => {
     queueRawResponse("", 200);
+    const log = createLog();
 
-    const result = await refreshCodebuddyToken("cbcn-empty-200-case", null);
+    const result = await refreshCodebuddyToken("cbcn-empty-200-case", log);
+
+    expect(isUnrecoverableRefreshError(result)).toBe(false);
+    expect(result).toMatchObject({ error: "transient_refresh_failure", status: 200 });
+  });
+
+  it("pins the vendor's own refusal: 200 with code 12153", async () => {
+    queueJsonResponse({
+      code: 12153,
+      msg: "refresh token failed:400 Bad Request: invalid_grant: Invalid refresh token",
+    });
+    const log = createLog();
+
+    const result = await refreshCodebuddyToken("cbcn-12153-case", log);
 
     expect(isUnrecoverableRefreshError(result)).toBe(true);
+    expect(log.error).toHaveBeenCalledWith(
+      "TOKEN_REFRESH",
+      "CodeBuddy refresh token refused by the provider. Re-auth required.",
+      expect.objectContaining({ code: 12153 })
+    );
   });
 
   it("pins a revoked refresh token even when the status is 401", async () => {
@@ -283,18 +330,19 @@ describe("refreshCodebuddyToken (CN)", () => {
     );
   });
 
-  // 200 + code 0 + no token is the upstream saying "I do not know this refresh
-  // token", which is an answer about the grant, not about the network.
-  it("pins a 200 envelope that carries no access token", async () => {
+  // 200 + code 0 + no token says nothing about the grant by itself: only a body
+  // that names the refresh token is proof. Anything else is held, not pinned.
+  it("holds a 200 envelope that carries no access token when it names nothing", async () => {
     queueJsonResponse({ code: 0, data: { refreshToken: "cbcn-refresh-only" } });
     const log = createLog();
 
     const result = await refreshCodebuddyToken("cbcn-no-access-case", log);
 
-    expect(isUnrecoverableRefreshError(result)).toBe(true);
+    expect(isUnrecoverableRefreshError(result)).toBe(false);
+    expect(result).toMatchObject({ error: "transient_refresh_failure", code: 0, status: 200 });
     expect(log.error).toHaveBeenCalledWith(
       "TOKEN_REFRESH",
-      "CodeBuddy token refresh returned no access token",
+      "CodeBuddy token refresh returned no access token; holding the account",
       expect.objectContaining({ code: 0 })
     );
   });
@@ -352,6 +400,27 @@ describe("refreshCodebuddyToken (CN)", () => {
   // a still-valid grant should be rotated. The main chat path persists only the
   // fields this result carries, so the result itself must stamp lastRefreshAt —
   // otherwise a 28-day token that is "a day old" is re-refreshed on every call.
+  it("reports the token lifetime and the refresh window a renewal bought", async () => {
+    queueJsonResponse({
+      code: 0,
+      data: { accessToken: "cbcn-access-life", refreshToken: "cbcn-refresh-life", expiresIn: 2419200, refreshExpiresIn: 2592000 },
+    });
+
+    const result = await refreshCodebuddyToken("cbcn-life-case", null);
+
+    expect(result.tokenLifeMs).toBe(2419200 * 1000);
+    expect(result.refreshExpiresIn).toBe(2592000);
+  });
+
+  it("leaves the lifetime unstated when the answer does not state it", async () => {
+    queueJsonResponse({ code: 0, data: { accessToken: "cbcn-access-nolife", refreshToken: "cbcn-refresh-nolife" } });
+
+    const result = await refreshCodebuddyToken("cbcn-nolife-case", null);
+
+    expect(result).not.toHaveProperty("tokenLifeMs");
+    expect(result).not.toHaveProperty("refreshExpiresIn");
+  });
+
   it("stamps lastRefreshAt so age-based renewal never re-refreshes a valid grant", async () => {
     const before = Date.now();
     queueJsonResponse({ code: 0, data: { accessToken: "cbcn-stamp-access", expiresIn: 3600 } });

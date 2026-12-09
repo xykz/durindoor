@@ -99,7 +99,7 @@ async function refreshOne(connection) {
   // outcome, which is exactly checkAndRefreshToken's first step — call the same
   // refreshProviderCredentials, so the backoff here is measured against the same
   // single-use refresh token the request path spends.
-  const { refreshProviderCredentials, resolveCredentialProxyOptions } = await import(
+  const { refreshProviderCredentials, resolveCredentialProxyOptions, providerKeepsSignInOnDailyRenewal } = await import(
     "../../../open-sse/services/oauthCredentialManager.js"
   );
   const { updateProviderCredentials } = await import("./tokenRefresh.js");
@@ -123,11 +123,19 @@ async function refreshOne(connection) {
   // Going through checkAndRefreshToken instead would retry this on the very next
   // tick, spending the same refresh token again.
   const { failures, retryInMs } = noteRefreshFailure(connection.id);
-  log.warn("BG_TOKEN_REFRESH", "Renewal failed without proving the grant dead; backing off, row untouched", {
+  // For a sign-in that is renewed on a timer, a failed renewal is the whole
+  // failure mode: nobody reads this loop's log, so the account is first noticed
+  // when the vendor ends the grant. Say it in the words a sign-out report can be
+  // matched to, and say why the old token is being kept.
+  const keptBecause = providerKeepsSignInOnDailyRenewal(connection.provider) ?
+  "its current access token is kept, and renewal is tried again after the wait" :
+  "backing off, row untouched";
+  log.warn("BG_TOKEN_REFRESH", `Renewal failed without proving the grant dead; ${keptBecause}`, {
     id: connection.id,
     provider: connection.provider,
     failures,
-    retryInMs
+    retryInMs,
+    refreshTokenExpiresAt: connection.providerSpecificData?.refreshExpiresAt ?? null
   });
   return null;
 }

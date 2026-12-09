@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { refreshAndUpdateCredentials } from "../../src/shared/services/providerCredentials.js";
 import { rotationGroupFor } from "../../open-sse/services/refreshSerializer.js";
 import { providerRefreshContext } from "../../src/shared/utils/providerCredentialContext.js";
+import { __getRefreshDedupCacheSnapshotForTesting, __clearRefreshDedupCacheForTesting } from "../../open-sse/services/tokenRefresh/dedup.js";
+import { __clearRefreshFailureBufferForTesting } from "../../open-sse/services/refreshFailureBuffer.js";
 
 const NOW = Date.parse("2026-01-01T00:00:00.000Z");
 
@@ -444,6 +446,40 @@ describe("provider credential refresh service", () => {
       connection: winner,
       refreshed: false,
     });
+  });
+
+  it("stops answering for a spent refresh token when its renewal could not be saved", async () => {
+    // A renewal that spent the token but whose write lost the compare-and-swap
+    // must not also leave the spent token answering from the dedup reuse window
+    // (magpie-plugins workbuddy 0.2.63, `unsavedSignIns`). With the CodeBuddy CN
+    // fixture: the refresh token in question has first been spent once, so its
+    // result is cached for the reuse window.
+    __clearRefreshDedupCacheForTesting();
+    __clearRefreshFailureBufferForTesting();
+    const spent = "cbcn-spent-refresh";
+    const executor = {
+      needsRefresh: vi.fn(() => true),
+      refreshCredentials: vi.fn().mockResolvedValue({ accessToken: "losing-access", refreshToken: "losing-refresh" }),
+    };
+    const deps = dependencies(executor);
+    const provider = "codebuddy-cn";
+    const current = connection({ provider, refreshToken: spent });
+    deps.getProviderConnectionByIdImpl.mockResolvedValue(current);
+
+    // First, the same refresh token succeeds and is cached.
+    const winner = connection({ provider, accessToken: "winner-access", refreshToken: "winner-refresh" });
+    deps.updateProviderConnectionImpl.mockResolvedValueOnce({ applied: true, connection: winner });
+    await refreshAndUpdateCredentials(current, false, null, deps);
+    expect(__getRefreshDedupCacheSnapshotForTesting().size).toBe(0);
+
+    // Now the renewal is refused by the CAS: the store still holds `spent`.
+    __clearRefreshDedupCacheForTesting();
+    deps.updateProviderConnectionImpl.mockResolvedValueOnce({ applied: false, connection: winner });
+    await refreshAndUpdateCredentials(current, false, null, deps);
+
+    // Nothing answers for the spent token any more: a re-read goes to the store.
+    expect(__getRefreshDedupCacheSnapshotForTesting().size).toBe(0);
+    __clearRefreshFailureBufferForTesting();
   });
 
   it("reports deletion during the atomic write without mutating the input", async () => {

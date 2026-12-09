@@ -109,6 +109,35 @@ The daily renewal is evaluated in **two places**, not one:
 - On the request path, by `refreshAndUpdateCredentials` (`src/shared/services/providerCredentials.js`).
 - In the background scheduler, because `selectConnectionsNeedingRefresh` (`src/sse/services/backgroundTokenRefresh.js`) also keeps any row `shouldRefreshCredentials` calls due. Expiry-only selection left an account that was never used silently unprotected, which is precisely when a ~30-day refresh token lapses.
 
+### When a renewal fails but keeps the token
+
+A renewal can fail without proving the grant is dead: a timeout, a proxy that
+resets the connection, a gateway answering 200 with an empty body. Dropping the
+old access token in that case costs the request, so it is kept and the renewal
+is retried after a bounded wait (1 minute, doubling, capped at 30 minutes).
+For a sign-in that exists only because a timer renews it — CodeBuddy CN renews
+on use, once a day, because its refresh token expires after about 30 days — the
+failure is logged with the words "its current access token is kept, and renewal
+is tried again after the wait", together with when the refresh token itself
+expires. Without that line a grant that cannot be renewed for days is first
+noticed when the vendor ends it.
+
+A renewal that spends the refresh token but cannot save the new one is treated
+as a failure too, not as a success: the store still holds the spent token, so
+the spent token stops answering from the short reuse window and the connection
+enters the same bounded backoff. Otherwise the next caller would read the spent
+token from the store, be answered with the result of the spend that just
+happened, and the lost renewal would stay invisible until the window closed.
+
+### When a refresh token counts as dead
+
+Only a body that names the refresh token is proof: `invalid_grant`, an expired
+or reused refresh token, or CodeBuddy CN's `12153` with "refresh token failed".
+A bare 401/403, a 5xx, an unreadable body, or a 200 envelope carrying no token
+says nothing about the grant and is held instead. CodeBuddy CN states its own
+refusal as HTTP 200 with `12153`, so a front-door 401 is not the refresh token's
+verdict — `WWW-Authenticate: invalid_token` there names the access token.
+
 ### Refresh rotation groups
 
 Providers whose renewal mints a **single-use** refresh token must be listed in `ROTATION_LOCK_GROUP` (`open-sse/services/refreshSerializer.js`). A provider without a group entry lets the background scheduler, the dashboard usage poller, the quota sweeps and the chat path POST sibling refresh tokens at the same instant; the vendor treats the second presentation as replay and revokes the family. `codebuddy-cn` has its own lane for this reason. Group membership also turns off the proactive quota sweeps in `quotaAutoPing` and `providerQuotaTracker`, which skip grouped providers and read quota with the current access token instead.
