@@ -71,10 +71,17 @@ describe("background refresh: real refreshOne path", () => {
   });
 
   it("refreshes and persists a token the on-request lead would have skipped", async () => {
-    mocks.refreshProviderCredentials.mockResolvedValue({
-      accessToken: "new-access-token",
-      refreshToken: "new-refresh-token",
-      expiresIn: 3600,
+    // The mocked manager stands in for the in-lane network spend only, so it
+    // also plays the lane's commit: the real manager calls persistRefreshed
+    // while holding the rotation lane.
+    mocks.refreshProviderCredentials.mockImplementation(async (_provider, _creds, _log, _proxy, options) => {
+      const merged = {
+        accessToken: "new-access-token",
+        refreshToken: "new-refresh-token",
+        expiresIn: 3600,
+      };
+      await options.persistRefreshed(merged);
+      return merged;
     });
 
     // No refreshConnection injected — this drives the real refreshOne.
@@ -89,6 +96,7 @@ describe("background refresh: real refreshOne path", () => {
     const [connectionId, persisted] = mocks.updateProviderConnection.mock.calls[0];
     expect(connectionId).toBe("conn-integration");
     expect(persisted.accessToken).toBe("new-access-token");
+    expect(persisted.refreshToken).toBe("new-refresh-token");
   });
 
   it("still refreshes a token already inside the provider's own lead", async () => {

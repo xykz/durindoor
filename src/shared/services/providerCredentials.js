@@ -335,146 +335,146 @@ proxyOptions = null,
     // cross-connection collisions. Non-rotating providers pass through with no
     // locking.
     //
-    // The sibling-rotation read sits INSIDE the lane. Two requests can race off
-    // one stored row, and the loser must not re-spend a token the winner
-    // burned. This lane is the only mutex shared with the background tick (each
-    // entry point owns a separate in-flight map), so a read taken outside it
-    // can observe the pre-rotation row while a winner is mid-spend and still
-    // decide to spend. Reading after acquiring the lane means every queued
-    // caller sees the winner's committed rotation.
-    let adoptedRotation = null;
-    const refreshResult = await serializeRefresh(connection.provider, async () => {
-      adoptedRotation = await adoptSiblingRotation(connection, getProviderConnectionByIdImpl);
+    // The sibling-rotation read AND the CAS commit both sit INSIDE the lane.
+    // Two requests can race off one stored row, and the loser must not re-spend
+    // a token the winner burned. This lane is the only mutex shared with the
+    // background tick and the delegated multimodal path (each entry point owns
+    // a separate in-flight map), so anything taken outside it can observe the
+    // pre-rotation row while a winner is mid-spend. Keeping the whole
+    // validate-and-commit sequence in the lane means every queued caller reads
+    // the winner's committed rotation before it decides, closing the window a
+    // release-before-commit used to leave open.
+    return serializeRefresh(connection.provider, async () => {
+      const adoptedRotation = await adoptSiblingRotation(connection, getProviderConnectionByIdImpl);
       if (adoptedRotation) {
         log?.info?.("TOKEN_REFRESH", "Adopted a sibling rotation instead of spending the refresh token again", {
           provider: connection.provider,
           connectionId: connection.id
         });
-        return null;
+        // A sibling won the race and its rotation was adopted: nothing was
+        // spent, so there is no refresh result to validate or persist.
+        return adoptedRotation;
       }
-      return executor.refreshCredentials(credentials, createRefreshLogger(log), proxyOptions);
-    });
-    // A sibling won the race and its rotation was adopted: nothing was spent, so
-    // there is no refresh result to validate or persist.
-    if (adoptedRotation) return adoptedRotation;
-    if (isUnrecoverableRefreshError(refreshResult)) {
-      return reconcileConcurrentRotation(
-        connection,
-        expectedRefreshContext,
-        getProviderConnectionByIdImpl,
-        reconcileDelays,
-        wait,
-        { updateProviderConnectionImpl, now }
-      );
-    }
-    if (!refreshResult) {
-      if (connection.accessToken) return { connection, refreshed: false };
-      throw reauthorizationError();
-    }
+      const refreshResult = await executor.refreshCredentials(credentials, createRefreshLogger(log), proxyOptions);
+      if (isUnrecoverableRefreshError(refreshResult)) {
+        return reconcileConcurrentRotation(
+          connection,
+          expectedRefreshContext,
+          getProviderConnectionByIdImpl,
+          reconcileDelays,
+          wait,
+          { updateProviderConnectionImpl, now }
+        );
+      }
+      if (!refreshResult) {
+        if (connection.accessToken) return { connection, refreshed: false };
+        throw reauthorizationError();
+      }
 
-    if (!isObject(refreshResult) || Array.isArray(refreshResult)) throw malformedRefreshResult();
-    if (Object.hasOwn(refreshResult, "error")) {
-      if (connection.accessToken) return { connection, refreshed: false };
-      throw reauthorizationError();
-    }
-    const nowMs = safeRefreshClock(now);
-    const accessToken = optionalSecret(refreshResult, "accessToken");
-    if (!accessToken) throw malformedRefreshResult();
-    const updateData = { accessToken, updatedAt: new Date(nowMs).toISOString() };
-    for (const field of ["refreshToken", "idToken"]) {
-      const replacement = optionalSecret(refreshResult, field);
-      if (replacement) updateData[field] = replacement;
-    }
-    if (Object.hasOwn(refreshResult, "lastRefreshAt") && refreshResult.lastRefreshAt !== null && refreshResult.lastRefreshAt !== undefined && refreshResult.lastRefreshAt !== "") {
-      const lastRefreshAt = canonicalTimestamp(refreshResult.lastRefreshAt);
-      if (!lastRefreshAt || new Date(lastRefreshAt).getTime() > nowMs + MAX_REFRESH_CLOCK_SKEW_MS) throw malformedRefreshResult();
-      updateData.lastRefreshAt = lastRefreshAt;
-    }
+      if (!isObject(refreshResult) || Array.isArray(refreshResult)) throw malformedRefreshResult();
+      if (Object.hasOwn(refreshResult, "error")) {
+        if (connection.accessToken) return { connection, refreshed: false };
+        throw reauthorizationError();
+      }
+      const nowMs = safeRefreshClock(now);
+      const accessToken = optionalSecret(refreshResult, "accessToken");
+      if (!accessToken) throw malformedRefreshResult();
+      const updateData = { accessToken, updatedAt: new Date(nowMs).toISOString() };
+      for (const field of ["refreshToken", "idToken"]) {
+        const replacement = optionalSecret(refreshResult, field);
+        if (replacement) updateData[field] = replacement;
+      }
+      if (Object.hasOwn(refreshResult, "lastRefreshAt") && refreshResult.lastRefreshAt !== null && refreshResult.lastRefreshAt !== undefined && refreshResult.lastRefreshAt !== "") {
+        const lastRefreshAt = canonicalTimestamp(refreshResult.lastRefreshAt);
+        if (!lastRefreshAt || new Date(lastRefreshAt).getTime() > nowMs + MAX_REFRESH_CLOCK_SKEW_MS) throw malformedRefreshResult();
+        updateData.lastRefreshAt = lastRefreshAt;
+      }
 
-    const hasExpiresIn = Object.hasOwn(refreshResult, "expiresIn") && refreshResult.expiresIn !== null && refreshResult.expiresIn !== undefined && refreshResult.expiresIn !== "";
-    const hasExpiresAt = Object.hasOwn(refreshResult, "expiresAt") && refreshResult.expiresAt !== null && refreshResult.expiresAt !== undefined && refreshResult.expiresAt !== "";
-    const expiresIn = hasExpiresIn ? positiveExpirySeconds(refreshResult.expiresIn) : null;
-    const expiresAt = hasExpiresAt ? canonicalTimestamp(refreshResult.expiresAt) : null;
-    const expiresInMs = expiresIn === null ? null : expiresIn * 1000;
-    if (
-    hasExpiresIn && (
+      const hasExpiresIn = Object.hasOwn(refreshResult, "expiresIn") && refreshResult.expiresIn !== null && refreshResult.expiresIn !== undefined && refreshResult.expiresIn !== "";
+      const hasExpiresAt = Object.hasOwn(refreshResult, "expiresAt") && refreshResult.expiresAt !== null && refreshResult.expiresAt !== undefined && refreshResult.expiresAt !== "";
+      const expiresIn = hasExpiresIn ? positiveExpirySeconds(refreshResult.expiresIn) : null;
+      const expiresAt = hasExpiresAt ? canonicalTimestamp(refreshResult.expiresAt) : null;
+      const expiresInMs = expiresIn === null ? null : expiresIn * 1000;
+      if (
+      hasExpiresIn && (
 
-    !Number.isFinite(expiresInMs) ||
-    expiresInMs > MAX_REFRESH_LIFETIME_MS ||
-    !canonicalTimestamp(nowMs + expiresInMs)))
+      !Number.isFinite(expiresInMs) ||
+      expiresInMs > MAX_REFRESH_LIFETIME_MS ||
+      !canonicalTimestamp(nowMs + expiresInMs)))
 
-    {
+      {
+        throw malformedRefreshResult();
+      }
+      if (
+      hasExpiresAt && (
+      !expiresAt || new Date(expiresAt).getTime() > nowMs + MAX_REFRESH_LIFETIME_MS))
       throw malformedRefreshResult();
-    }
-    if (
-    hasExpiresAt && (
-    !expiresAt || new Date(expiresAt).getTime() > nowMs + MAX_REFRESH_LIFETIME_MS))
-    throw malformedRefreshResult();
-    if (hasExpiresIn) {
-      updateData.expiresAt = canonicalTimestamp(nowMs + expiresInMs);
-      updateData.expiresIn = expiresIn;
-    } else if (hasExpiresAt) {
-      updateData.expiresAt = expiresAt;
-    }
-
-    const providerSpecificUpdates = {};
-    const copilotToken = optionalSecret(refreshResult, "copilotToken");
-    if (copilotToken) providerSpecificUpdates.copilotToken = copilotToken;
-    if (Object.hasOwn(refreshResult, "copilotTokenExpiresAt") && refreshResult.copilotTokenExpiresAt !== null && refreshResult.copilotTokenExpiresAt !== undefined && refreshResult.copilotTokenExpiresAt !== "") {
-      const expiresAt = canonicalTimestamp(refreshResult.copilotTokenExpiresAt);
-      if (!expiresAt || new Date(expiresAt).getTime() > nowMs + MAX_REFRESH_LIFETIME_MS) {
-        throw malformedRefreshResult();
+      if (hasExpiresIn) {
+        updateData.expiresAt = canonicalTimestamp(nowMs + expiresInMs);
+        updateData.expiresIn = expiresIn;
+      } else if (hasExpiresAt) {
+        updateData.expiresAt = expiresAt;
       }
-      providerSpecificUpdates.copilotTokenExpiresAt = expiresAt;
-    }
-    if (Object.hasOwn(refreshResult, "providerSpecificData") && refreshResult.providerSpecificData !== null && refreshResult.providerSpecificData !== undefined) {
-      if (!isObject(refreshResult.providerSpecificData) || Array.isArray(refreshResult.providerSpecificData)) {
-        throw malformedRefreshResult();
-      }
-      const originalProviderData = connection.providerSpecificData && isObject(
-        connection.providerSpecificData) &&
-      !Array.isArray(connection.providerSpecificData) ?
-      connection.providerSpecificData :
-      {};
-      for (const [field, value] of Object.entries(refreshResult.providerSpecificData)) {
-        if (!REFRESH_METADATA_FIELDS.has(field) || value === null || value === undefined || value === "") continue;
-        // Some legacy refreshers echo their entire input metadata object. Do
-        // not revalidate or rewrite unchanged stored values after an upstream
-        // may already have rotated its one-time refresh token.
-        if (Object.hasOwn(originalProviderData, field) && originalProviderData[field] === value) continue;
-        providerSpecificUpdates[field] = validatedMetadataValue(field, value);
-      }
-    }
-    if (Object.keys(providerSpecificUpdates).length > 0) updateData.providerSpecificData = providerSpecificUpdates;
 
-    if (Object.keys(updateData).length === 1) {
-      if (connection.accessToken) return { connection, refreshed: false };
-      throw reauthorizationError();
-    }
+      const providerSpecificUpdates = {};
+      const copilotToken = optionalSecret(refreshResult, "copilotToken");
+      if (copilotToken) providerSpecificUpdates.copilotToken = copilotToken;
+      if (Object.hasOwn(refreshResult, "copilotTokenExpiresAt") && refreshResult.copilotTokenExpiresAt !== null && refreshResult.copilotTokenExpiresAt !== undefined && refreshResult.copilotTokenExpiresAt !== "") {
+        const expiresAt = canonicalTimestamp(refreshResult.copilotTokenExpiresAt);
+        if (!expiresAt || new Date(expiresAt).getTime() > nowMs + MAX_REFRESH_LIFETIME_MS) {
+          throw malformedRefreshResult();
+        }
+        providerSpecificUpdates.copilotTokenExpiresAt = expiresAt;
+      }
+      if (Object.hasOwn(refreshResult, "providerSpecificData") && refreshResult.providerSpecificData !== null && refreshResult.providerSpecificData !== undefined) {
+        if (!isObject(refreshResult.providerSpecificData) || Array.isArray(refreshResult.providerSpecificData)) {
+          throw malformedRefreshResult();
+        }
+        const originalProviderData = connection.providerSpecificData && isObject(
+          connection.providerSpecificData) &&
+        !Array.isArray(connection.providerSpecificData) ?
+        connection.providerSpecificData :
+        {};
+        for (const [field, value] of Object.entries(refreshResult.providerSpecificData)) {
+          if (!REFRESH_METADATA_FIELDS.has(field) || value === null || value === undefined || value === "") continue;
+          // Some legacy refreshers echo their entire input metadata object. Do
+          // not revalidate or rewrite unchanged stored values after an upstream
+          // may already have rotated its one-time refresh token.
+          if (Object.hasOwn(originalProviderData, field) && originalProviderData[field] === value) continue;
+          providerSpecificUpdates[field] = validatedMetadataValue(field, value);
+        }
+      }
+      if (Object.keys(providerSpecificUpdates).length > 0) updateData.providerSpecificData = providerSpecificUpdates;
 
-    const commit = await updateProviderConnectionImpl(connection.id, updateData, {
-      expectedRefreshContext,
-      returnCommitResult: true
+      if (Object.keys(updateData).length === 1) {
+        if (connection.accessToken) return { connection, refreshed: false };
+        throw reauthorizationError();
+      }
+
+      const commit = await updateProviderConnectionImpl(connection.id, updateData, {
+        expectedRefreshContext,
+        returnCommitResult: true
+      });
+      if (commit === null) {
+        const error = new Error("Provider connection no longer exists");
+        error.code = "PROVIDER_CONNECTION_NOT_FOUND";
+        throw error;
+      }
+      const structured = commit && isObject(commit) && Object.hasOwn(commit, "connection") ?
+      commit :
+      { applied: true, connection: commit };
+      const fallback = {
+        ...connection,
+        ...updateData,
+        providerSpecificData: updateData.providerSpecificData ?
+        { ...(connection.providerSpecificData || {}), ...updateData.providerSpecificData } :
+        connection.providerSpecificData
+      };
+      return {
+        connection: structured.connection || fallback,
+        refreshed: structured.applied !== false
+      };
     });
-    if (commit === null) {
-      const error = new Error("Provider connection no longer exists");
-      error.code = "PROVIDER_CONNECTION_NOT_FOUND";
-      throw error;
-    }
-    const structured = commit && isObject(commit) && Object.hasOwn(commit, "connection") ?
-    commit :
-    { applied: true, connection: commit };
-    const fallback = {
-      ...connection,
-      ...updateData,
-      providerSpecificData: updateData.providerSpecificData ?
-      { ...(connection.providerSpecificData || {}), ...updateData.providerSpecificData } :
-      connection.providerSpecificData
-    };
-    return {
-      connection: structured.connection || fallback,
-      refreshed: structured.applied !== false
-    };
   })();
   credentialRefreshInflight.set(key, operation);
   operation.catch(() => {}).finally(() => {

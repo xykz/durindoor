@@ -22,11 +22,12 @@ import {
   refreshKiroToken as _refreshKiroToken,
   getRefreshLeadMs as _getRefreshLeadMs } from
 "open-sse/services/tokenRefresh.js";
+import * as _oauthCredentialManager from "open-sse/services/oauthCredentialManager.js";
 import {
-  refreshProviderCredentials as _refreshProviderCredentials,
   resolveCredentialProxyOptions as _resolveCredentialProxyOptions,
   shouldRefreshCredentials as _shouldRefreshCredentials } from
 "open-sse/services/oauthCredentialManager.js";
+import { providerRefreshContext } from "../../shared/utils/providerCredentialContext.js";
 
 export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
@@ -159,38 +160,7 @@ function _refreshProjectId(provider, connectionId, accessToken, proxyOptions) {
  */
 export async function updateProviderCredentials(connectionId, newCredentials) {
   try {
-    const updates = {};
-
-    if (newCredentials.accessToken) updates.accessToken = newCredentials.accessToken;
-    if (newCredentials.refreshToken) updates.refreshToken = newCredentials.refreshToken;
-    if (newCredentials.idToken) updates.idToken = newCredentials.idToken;
-    if (newCredentials.lastRefreshAt) updates.lastRefreshAt = newCredentials.lastRefreshAt;
-    if (newCredentials.expiresAt) updates.expiresAt = newCredentials.expiresAt;
-    if (newCredentials.expiresIn) {
-      updates.expiresAt = toExpiresAt(newCredentials.expiresIn);
-      updates.expiresIn = newCredentials.expiresIn;
-    } else if (newCredentials.expiresAt) {
-      const expiresAt = normalizeExpiresAt(newCredentials.expiresAt);
-      if (expiresAt) {
-        updates.expiresAt = expiresAt;
-        updates.expiresIn = Math.max(1, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000));
-      }
-    }
-    if (newCredentials.providerSpecificData) {
-      updates.providerSpecificData = {
-        ...(newCredentials.existingProviderSpecificData || {}),
-        ...newCredentials.providerSpecificData
-      };
-    }
-    if (newCredentials.copilotToken || newCredentials.copilotTokenExpiresAt) {
-      updates.providerSpecificData = {
-        ...(updates.providerSpecificData || newCredentials.existingProviderSpecificData || {}),
-        ...(newCredentials.copilotToken ? { copilotToken: newCredentials.copilotToken } : null),
-        ...(newCredentials.copilotTokenExpiresAt ? { copilotTokenExpiresAt: newCredentials.copilotTokenExpiresAt } : null)
-      };
-    }
-    if (newCredentials.projectId) updates.projectId = newCredentials.projectId;
-
+    const updates = buildCredentialUpdates(newCredentials);
     const result = await updateProviderConnection(connectionId, updates);
     log.info("TOKEN_REFRESH", "Credentials updated in localDb", {
       connectionId,
@@ -204,6 +174,47 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
     });
     return false;
   }
+}
+
+/**
+ * Map a refreshed-credential object onto the subset of connection columns that
+ * should be written. Shared by the out-of-lane `updateProviderCredentials` and
+ * the in-lane CAS commit so both write identical fields.
+ */
+function buildCredentialUpdates(newCredentials) {
+  const updates = {};
+
+  if (newCredentials.accessToken) updates.accessToken = newCredentials.accessToken;
+  if (newCredentials.refreshToken) updates.refreshToken = newCredentials.refreshToken;
+  if (newCredentials.idToken) updates.idToken = newCredentials.idToken;
+  if (newCredentials.lastRefreshAt) updates.lastRefreshAt = newCredentials.lastRefreshAt;
+  if (newCredentials.expiresAt) updates.expiresAt = newCredentials.expiresAt;
+  if (newCredentials.expiresIn) {
+    updates.expiresAt = toExpiresAt(newCredentials.expiresIn);
+    updates.expiresIn = newCredentials.expiresIn;
+  } else if (newCredentials.expiresAt) {
+    const expiresAt = normalizeExpiresAt(newCredentials.expiresAt);
+    if (expiresAt) {
+      updates.expiresAt = expiresAt;
+      updates.expiresIn = Math.max(1, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000));
+    }
+  }
+  if (newCredentials.providerSpecificData) {
+    updates.providerSpecificData = {
+      ...(newCredentials.existingProviderSpecificData || {}),
+      ...newCredentials.providerSpecificData
+    };
+  }
+  if (newCredentials.copilotToken || newCredentials.copilotTokenExpiresAt) {
+    updates.providerSpecificData = {
+      ...(updates.providerSpecificData || newCredentials.existingProviderSpecificData || {}),
+      ...(newCredentials.copilotToken ? { copilotToken: newCredentials.copilotToken } : null),
+      ...(newCredentials.copilotTokenExpiresAt ? { copilotTokenExpiresAt: newCredentials.copilotTokenExpiresAt } : null)
+    };
+  }
+  if (newCredentials.projectId) updates.projectId = newCredentials.projectId;
+
+  return updates;
 }
 
 // ─── Local-specific: proactive token refresh ─────────────────────────────────
@@ -241,18 +252,37 @@ export async function checkAndRefreshToken(provider, credentials, proxyOptions =
       lastRefreshAt: creds.lastRefreshAt || null
     });
 
-    const newCreds = await _refreshProviderCredentials(provider, creds, log, effectiveProxyOptions, {
-      loadConnection: getProviderConnectionById
-    });
+    // Access this through the namespace (`_oauthCredentialManager
+    // .refreshProviderCredentials`), never destructured into a local binding:
+    // a namespace property resolves at call time, so test doubles that replace
+    // the export still intercept this path.
+    const newCreds = await _oauthCredentialManager.refreshProviderCredentials(
+      provider, creds, log, effectiveProxyOptions, {
+        loadConnection: getProviderConnectionById,
+        // Persist the rotated credential INSIDE the rotation lane (before it is
+        // released). A caller queued behind this one must not be able to read
+        // the row we just replaced and re-spend a refresh token we already
+        // burned. The write is a compare-and-swap on the pre-refresh context:
+        // a concurrent display edit cannot clobber the merge, and applied:false
+        // means another writer rotated first — we adopt the committed row and
+        // do not overwrite it.
+        persistRefreshed: async (mergedCreds) => {
+          if (!creds.connectionId) return;
+          const commit = await updateProviderConnection(creds.connectionId, buildCredentialUpdates({
+            ...mergedCreds,
+            existingProviderSpecificData: creds.providerSpecificData
+          }), {
+            expectedRefreshContext: providerRefreshContext(creds),
+            returnCommitResult: true
+          });
+          if (commit?.applied === false && commit.connection) {
+            creds = { ...creds, ...commit.connection };
+          }
+        }
+      });
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
-      const mergedCreds = {
-        ...newCreds,
-        existingProviderSpecificData: creds.providerSpecificData
-      };
-
-      // Persist to DB (non-blocking path continues below)
-      await updateProviderCredentials(creds.connectionId, mergedCreds);
-
+      // Already persisted in-lane by `persistRefreshed` above; record the
+      // refreshed fields on the in-memory credential only.
       creds = {
         ...creds,
         ...newCreds,

@@ -316,6 +316,7 @@ export async function refreshProviderCredentials(provider, credentials, log, pro
   if (!credentials) return null;
   const effectiveProxyOptions = resolveCredentialProxyOptions(credentials, proxyOptions);
   const loadConnection = options.loadConnection;
+  const persistRefreshed = options.persistRefreshed;
 
   return withCredentialRefreshLock(provider, credentials, async () => {
     // Serialize the network refresh across every connection in the same
@@ -347,7 +348,18 @@ export async function refreshProviderCredentials(provider, credentials, log, pro
         log,
         effectiveProxyOptions
       );
-      return mergeRefreshedCredentials(provider, credentials, refreshed);
+      const merged = mergeRefreshedCredentials(provider, credentials, refreshed);
+      // The lane owns the commit as well as the spend whenever the caller can
+      // write the store. Committing only after this lane is released is the bug
+      // that signs an account out on rotating issuers: the next queued caller
+      // enters the lane while the store still holds the pre-rotation row,
+      // adoptSiblingRotation sees nothing, and it spends the refresh token the
+      // winner just rotated away. A dead grant is never written back (the
+      // caller's pin or the store's existing row stays authoritative).
+      if (persistRefreshed && merged && !isUnrecoverableRefreshError(merged)) {
+        await persistRefreshed(merged);
+      }
+      return merged;
     });
   }, effectiveProxyOptions);
 }

@@ -102,6 +102,17 @@ const COOLDOWN = {
 };
 
 /**
+ * How long a durable `reauth_required` pin stays routable before selection
+ * hides the connection. A dead-grant refresh pins the row (see
+ * persistReauthRequired); we keep serving the last live access token for this
+ * grace window so an in-flight session is not yanked mid-request, then stop
+ * routing to a connection whose refresh token is provably gone. The background
+ * refresher never spends a pinned row at all — this window only governs
+ * request-path selection.
+ */
+export const REAUTH_REQUIRED_COOLDOWN_MS = 30 * 60 * 1000;
+
+/**
  * Unified error classification rules.
  * Terminal status rules are resolved before text rules so a client error can
  * never rotate accounts merely because its message resembles a transient error.

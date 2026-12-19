@@ -42,9 +42,12 @@ describe("project-id proxy routing", () => {
     removeConnection("connection-strict");
     removeConnection("connection-shared");
     removeConnection("connection-redaction");
-    mocks.refreshProviderCredentials.mockResolvedValue({
-      accessToken: "rotated-access",
-      expiresIn: 3600,
+    // The real manager persists the rotation while holding the lane, so the
+    // mock manager calls the caller's persistRefreshed hook as well.
+    mocks.refreshProviderCredentials.mockImplementation(async (_provider, _creds, _log, _proxy, options) => {
+      const merged = { accessToken: "rotated-access", expiresIn: 3600 };
+      await options?.persistRefreshed?.(merged);
+      return merged;
     });
   });
 

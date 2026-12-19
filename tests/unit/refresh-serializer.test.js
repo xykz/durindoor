@@ -191,6 +191,47 @@ describe("refresh serializer", () => {
     await expect(next).resolves.toBe("recovered");
   });
 
+  it("runs a same-group nested refresh inline instead of deadlocking on its own lane", async () => {
+    // Entry A (providerCredentials.refreshAndUpdateCredentials) holds the lane
+    // while its provider executor's refreshCredentials delegates to entry B
+    // (oauthCredentialManager.refreshProviderCredentials), which enters the same
+    // lane again for codex/qwen/gemini-cli/... Without re-entrancy the inner
+    // call queues behind the outer lane and waits on itself forever.
+    process.env.CODEX_REFRESH_SPACING_MS = "0";
+    const { serializeRefresh } = await import("../../open-sse/services/refreshSerializer.js");
+    await expect(
+      serializeRefresh("codex", () => serializeRefresh("codex", async () => "inner"))
+    ).resolves.toBe("inner");
+    await expect(
+      serializeRefresh("codebuddy-cn", () => serializeRefresh("codebuddy-cn", async () => "inner-cn"))
+    ).resolves.toBe("inner-cn");
+  });
+
+  it("does not let nested re-entrancy break queuing for independent callers", async () => {
+    process.env.CODEX_REFRESH_SPACING_MS = "0";
+    const events = [];
+    let releaseOuter;
+    const outer = serializeRefresh("codex", async () => {
+      events.push("outer:start");
+      const nested = await serializeRefresh("codex", async () => {
+        events.push("nested");
+        return "n";
+      });
+      await new Promise((resolve) => { releaseOuter = resolve; });
+      events.push("outer:end");
+      return nested;
+    });
+    const independent = serializeRefresh("codex", async () => {
+      events.push("independent");
+      return "i";
+    });
+    await flushMicrotasks();
+    expect(events).toEqual(["outer:start", "nested"]);
+    releaseOuter();
+    await expect(Promise.all([outer, independent])).resolves.toEqual(["n", "i"]);
+    expect(events).toEqual(["outer:start", "nested", "outer:end", "independent"]);
+  });
+
   it("defaults the spacing to 2000ms and falls back on unparseable env", () => {
     expect(getRefreshSpacingMs()).toBe(2000);
     process.env.CODEX_REFRESH_SPACING_MS = "";

@@ -81,6 +81,25 @@ A connection can be active, unavailable, locked for a model, expired, or missing
 | Model lock | A model-specific cooldown when only one model fails. |
 | Usage | Tokens, requests, cost estimates, and reset information where supported. |
 
+### Refresh and reconnect
+
+Rotating issuers (CodeBuddy CN among them) rotate the refresh token on every
+successful refresh and revoke the whole grant family if a spent token shows up
+again. Two rules protect a connection from that:
+
+- **One spend per rotation.** A refresh is serialized per rotation group, and the
+  rotated credential is written back to the store *before* the slot is released.
+  A request, the background refresher, and a multimodal handler that queue behind
+  the winner therefore read the new token and reuse it instead of spending the
+  old one. A compare-and-swap on the pre-refresh credential keeps a concurrent
+  dashboard edit from being overwritten.
+- **A dead grant is pinned, not retried.** When the issuer answers that the grant
+  is gone, the connection is marked `reauth_required` (the dashboard shows
+  **Reconnect**). The background refresher never spends that connection again,
+  and request selection stops routing to it 30 minutes (`REAUTH_REQUIRED_COOLDOWN_MS`)
+  after the pin so in-flight sessions can finish. Completing a fresh OAuth login
+  clears the pin.
+
 ## Account Fallback
 
 When a provider has multiple active connections, DurinDoor can choose another account if the current one fails. This is separate from combo fallback. Account fallback stays inside the same provider and model; combo fallback moves to another model in the configured chain.

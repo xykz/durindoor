@@ -4,6 +4,7 @@
 import * as log from "../utils/logger.js";
 import { getRefreshLeadMs } from "open-sse/services/tokenRefresh.js";
 import { getCredentialExpiryMs } from "open-sse/services/oauthCredentialManager.js";
+import { isReauthPinned } from "../../shared/utils/connectionStatus.js";
 
 /** Refresh when expiry is within 30 minutes (or the provider on-request lead, whichever larger). */
 import { isBrowser } from "../../shared/utils/typeChecks.js";
@@ -51,6 +52,13 @@ export function selectConnectionsNeedingRefresh(connections, nowMs = Date.now())
   const out = [];
   for (const conn of connections) {
     if (!conn) continue;
+
+    // Never spend the refresh token of a connection already pinned
+    // `reauth_required` — that token is provably dead (the last refresh got a
+    // dead grant), so retrying it every tick only burns upstream calls and
+    // spams logs. A human reconnect (which rotates the row and clears the pin)
+    // is what re-arms this connection, not the scheduler.
+    if (isReauthPinned(conn)) continue;
 
     const authType = String(conn.authType || "").toLowerCase().replace(/_/g, "");
     if (authType !== "oauth") continue;
